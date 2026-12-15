@@ -61,3 +61,97 @@ type SearchResult struct {
 	ExchangePair string     `json:"exchangePair"`
 	AssetClass   AssetClass `json:"assetClass"`
 }
+
+type Prediction struct {
+	ID           int64      `json:"id"`
+	SymbolID     int64      `json:"symbolId"`
+	ExchangePair string     `json:"exchangePair,omitempty"`
+	Timeframe    string     `json:"timeframe"`
+	StrategyID   string     `json:"strategyId"`
+	Regime       string     `json:"regime"`
+	Direction    string     `json:"direction"` // "LONG" | "SHORT"
+	EntryPrice   float64    `json:"entryPrice"`
+	StopLoss     float64    `json:"stopLoss"`
+	TakeProfit   float64    `json:"takeProfit"`
+	ExpectedRR   float64    `json:"expectedRR"`
+	Confidence   float64    `json:"confidence"`
+	ReasonJSON   string     `json:"reasonJson"`
+	Status       string     `json:"status"` // "PENDING" | "WIN" | "LOSS" | "EXPIRED"
+	ActualR      *float64   `json:"actualR,omitempty"`
+	MFE          *float64   `json:"mfe,omitempty"`
+	MAE          *float64   `json:"mae,omitempty"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	ResolvedAt   *time.Time `json:"resolvedAt,omitempty"`
+}
+
+type OpenPaperTrade struct {
+	ID           int64
+	PredictionID *int64
+	Symbol       Symbol
+	Side         string
+	Quantity     float64
+	EntryPrice   float64
+	StopLoss     float64
+	TakeProfit   float64
+	Fees         float64
+	Slippage     float64
+	OpenedAt     time.Time
+	StrategyID   string
+	Timeframe    string
+	Regime       string
+}
+
+type Trade struct {
+	ID           int64     `json:"id,omitempty"`
+	PredictionID *int64    `json:"predictionId,omitempty"`
+	Mode         string    `json:"mode"` // "BACKTEST" | "PAPER" | "LIVE"
+	SymbolID     int64     `json:"symbolId"`
+	Side         string    `json:"side"` // "LONG" | "SHORT"
+	Quantity     float64   `json:"quantity"`
+	EntryPrice   float64   `json:"entryPrice"`
+	ExitPrice    float64   `json:"exitPrice"`
+	Fees         float64   `json:"fees"`
+	Slippage     float64   `json:"slippage"`
+	PnL          float64   `json:"pnl"`
+	PnLR         float64   `json:"pnlR"`
+	OpenedAt     time.Time `json:"openedAt"`
+	ClosedAt     time.Time `json:"closedAt"`
+	Regime       string    `json:"regime,omitempty"`
+	MFE          float64   `json:"mfe,omitempty"`
+	MAE          float64   `json:"mae,omitempty"`
+}
+
+type StrategyStat struct {
+	ID           int64     `json:"id"`
+	SymbolID     int64     `json:"symbolId"`
+	ExchangePair string    `json:"exchangePair,omitempty"`
+	Timeframe    string    `json:"timeframe"`
+	StrategyID   string    `json:"strategyId"`
+	Regime       string    `json:"regime"`
+	SampleSize   int       `json:"sampleSize"`
+	WinRate      float64   `json:"winRate"`
+	AvgWinR      float64   `json:"avgWinR"`
+	AvgLossR     float64   `json:"avgLossR"`
+	ExpectancyR  float64   `json:"expectancyR"`
+	ProfitFactor float64   `json:"profitFactor"`
+	MaxDrawdownR float64   `json:"maxDrawdownR"`
+	IsEnabled    bool      `json:"isEnabled"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+}
+
+type BacktestRun struct {
+	ID             int64     `json:"id"`
+	SymbolID       int64     `json:"symbolId"`
+	ExchangePair   string    `json:"exchangePair,omitempty"`
+	Timeframe      string    `json:"timeframe"`
+	StrategyID     string    `json:"strategyId"`
+	StartDate      time.Time `json:"startDate"`
+	EndDate        time.Time `json:"endDate"`
+	TotalTrades    int       `json:"totalTrades"`
+	WinRate        float64   `json:"winRate"`
+	ExpectancyR    float64   `json:"expectancyR"`
+	ProfitFactor   float64   `json:"profitFactor"`
+	MaxDrawdownPct float64   `json:"maxDrawdownPct"`
+	NetPnLPct      float64   `json:"netPnlPct"`
+	CreatedAt      time.Time `json:"createdAt"`
+}

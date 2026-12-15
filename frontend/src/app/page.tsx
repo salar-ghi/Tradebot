@@ -1,5 +1,5 @@
-import { MarketTerminal } from "@/components/market-terminal";
+import { TradingWorkspace } from "@/components/trading-workspace";
 
 export default function HomePage() {
-  return <MarketTerminal />;
+  return <TradingWorkspace />;
 }

@@ -93,20 +93,45 @@ func Resolve(query string) (Resolved, bool) {
 				}, true
 			}
 		}
+		if NormalizeQuery(inst.Pair) == n || NormalizeQuery(inst.DisplayName) == n {
+			return Resolved{
+				QueryName:    NormalizeQuery(inst.Keys[0]),
+				DisplayName:  inst.DisplayName,
+				ExchangePair: inst.Pair,
+				AssetClass:   inst.AssetClass,
+				Source:       inst.Source,
+			}, true
+		}
 	}
 
 	upper := strings.ToUpper(n)
+	if strings.HasSuffix(upper, "=X") || strings.HasSuffix(upper, "=F") {
+		base := strings.TrimSuffix(strings.TrimSuffix(upper, "=X"), "=F")
+		if base != "" {
+			return Resolved{
+				QueryName:    n,
+				DisplayName:  upper,
+				ExchangePair: upper,
+				AssetClass:   models.AssetForex,
+				Source:       SourceYahoo,
+			}, true
+		}
+		return Resolved{}, false
+	}
 	if strings.HasSuffix(upper, "USDT") || strings.HasSuffix(upper, "USDC") {
 		base := strings.TrimSuffix(strings.TrimSuffix(upper, "USDT"), "USDC")
-		return Resolved{
-			QueryName:    n,
-			DisplayName:  base,
-			ExchangePair: upper,
-			AssetClass:   models.AssetCrypto,
-			Source:       SourceBinance,
-		}, true
+		if base != "" && isASCIIAlnum(base) {
+			return Resolved{
+				QueryName:    n,
+				DisplayName:  base,
+				ExchangePair: upper,
+				AssetClass:   models.AssetCrypto,
+				Source:       SourceBinance,
+			}, true
+		}
+		return Resolved{}, false
 	}
-	if len(upper) >= 2 && len(upper) <= 10 {
+	if len(upper) >= 2 && len(upper) <= 10 && isASCIIAlnum(upper) {
 		return Resolved{
 			QueryName:    n,
 			DisplayName:  upper,
@@ -116,6 +141,18 @@ func Resolve(query string) (Resolved, bool) {
 		}, true
 	}
 	return Resolved{}, false
+}
+
+func isASCIIAlnum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isUpper := c >= 'A' && c <= 'Z'
+		if !isDigit && !isUpper {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func Search(query string) []models.SearchResult {

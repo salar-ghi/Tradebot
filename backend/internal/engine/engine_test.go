@@ -1,0 +1,372 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+
+	"tradebot/internal/models"
+	"tradebot/internal/risk"
+	"tradebot/internal/strategy"
+)
+
+type memStore struct {
+	symbols     map[string]models.Symbol
+	candles     map[string][]models.Candle
+	metas       map[string]models.DatasetMeta
+	predictions []models.Prediction
+	stats       map[string]models.StrategyStat
+	openTrades  map[int64]models.OpenPaperTrade
+	closedPnLs  []struct {
+		pnl    float64
+		closed time.Time
+	}
+	nextID int64
+}
+
+func newMemStore() *memStore {
+	return &memStore{
+		symbols:    make(map[string]models.Symbol),
+		candles:    make(map[string][]models.Candle),
+		metas:      make(map[string]models.DatasetMeta),
+		stats:      make(map[string]models.StrategyStat),
+		openTrades: make(map[int64]models.OpenPaperTrade),
+		nextID:     1,
+	}
+}
+
+func (m *memStore) FindSymbolByQuery(_ context.Context, query string) (*models.Symbol, error) {
+	for _, s := range m.symbols {
+		if s.ExchangePair == query || s.QueryName == query {
+			cp := s
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *memStore) GetCandles(_ context.Context, symbolID int64, timeframe string) ([]models.Candle, error) {
+	return m.candles[fmt.Sprintf("%d:%s", symbolID, timeframe)], nil
+}
+
+func (m *memStore) GetDatasetMeta(_ context.Context, symbolID int64, timeframe string) (*models.DatasetMeta, error) {
+	if meta, ok := m.metas[fmt.Sprintf("%d:%s", symbolID, timeframe)]; ok {
+		cp := meta
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (m *memStore) InsertPrediction(_ context.Context, p models.Prediction) (models.Prediction, error) {
+	p.ID = m.nextID
+	m.nextID++
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now().UTC()
+	}
+	for _, s := range m.symbols {
+		if s.ID == p.SymbolID {
+			p.ExchangePair = s.ExchangePair
+		}
+	}
+	m.predictions = append(m.predictions, p)
+	return p, nil
+}
+
+func (m *memStore) ResolvePrediction(_ context.Context, id int64, status string, actualR, mfe, mae float64, resolvedAt time.Time) error {
+	for i := range m.predictions {
+		if m.predictions[i].ID == id {
+			m.predictions[i].Status = status
+			m.predictions[i].ActualR = &actualR
+			m.predictions[i].MFE = &mfe
+			m.predictions[i].MAE = &mae
+			t := resolvedAt
+			m.predictions[i].ResolvedAt = &t
+			break
+		}
+	}
+	return nil
+}
+
+func (m *memStore) ListPendingPredictions(_ context.Context) ([]models.Prediction, error) {
+	var out []models.Prediction
+	for _, p := range m.predictions {
+		if p.Status == "PENDING" {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) ListPredictions(_ context.Context, symbolID int64, timeframe, strategyID, status string, limit int) ([]models.Prediction, error) {
+	var out []models.Prediction
+	for i := len(m.predictions) - 1; i >= 0; i-- {
+		p := m.predictions[i]
+		if symbolID != 0 && p.SymbolID != symbolID {
+			continue
+		}
+		if timeframe != "" && p.Timeframe != timeframe {
+			continue
+		}
+		if strategyID != "" && p.StrategyID != strategyID {
+			continue
+		}
+		if status != "" && p.Status != status {
+			continue
+		}
+		out = append(out, p)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) ListResolvedPredictionsWindow(_ context.Context, symbolID int64, timeframe, strategyID, regime string, limit int) ([]models.Prediction, error) {
+	var out []models.Prediction
+	for i := len(m.predictions) - 1; i >= 0; i-- {
+		p := m.predictions[i]
+		if p.SymbolID == symbolID && p.Timeframe == timeframe && p.StrategyID == strategyID && p.Regime == regime && p.Status != "PENDING" {
+			out = append(out, p)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func statMapKey(sid int64, tf, strat, reg string) string {
+	return fmt.Sprintf("%d:%s:%s:%s", sid, tf, strat, reg)
+}
+
+func (m *memStore) GetStrategyStat(_ context.Context, symbolID int64, timeframe, strategyID, regime string) (*models.StrategyStat, error) {
+	if st, ok := m.stats[statMapKey(symbolID, timeframe, strategyID, regime)]; ok {
+		cp := st
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (m *memStore) UpsertStrategyStat(_ context.Context, st models.StrategyStat) (models.StrategyStat, error) {
+	if st.ID == 0 {
+		st.ID = m.nextID
+		m.nextID++
+	}
+	st.UpdatedAt = time.Now().UTC()
+	m.stats[statMapKey(st.SymbolID, st.Timeframe, st.StrategyID, st.Regime)] = st
+	return st, nil
+}
+
+func (m *memStore) ListStrategyStats(_ context.Context, symbolID int64, timeframe, strategyID string) ([]models.StrategyStat, error) {
+	var out []models.StrategyStat
+	for _, st := range m.stats {
+		if symbolID != 0 && st.SymbolID != symbolID {
+			continue
+		}
+		if timeframe != "" && st.Timeframe != timeframe {
+			continue
+		}
+		if strategyID != "" && st.StrategyID != strategyID {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+func (m *memStore) OpenPaperTrade(_ context.Context, t models.Trade) (int64, error) {
+	id := m.nextID
+	m.nextID++
+	var sym models.Symbol
+	for _, s := range m.symbols {
+		if s.ID == t.SymbolID {
+			sym = s
+		}
+	}
+	m.openTrades[id] = models.OpenPaperTrade{
+		ID:           id,
+		PredictionID: t.PredictionID,
+		Symbol:       sym,
+		Side:         t.Side,
+		Quantity:     t.Quantity,
+		EntryPrice:   t.EntryPrice,
+		Fees:         t.Fees,
+		Slippage:     t.Slippage,
+		OpenedAt:     t.OpenedAt,
+	}
+	for _, p := range m.predictions {
+		if t.PredictionID != nil && p.ID == *t.PredictionID {
+			tr := m.openTrades[id]
+			tr.StopLoss = p.StopLoss
+			tr.TakeProfit = p.TakeProfit
+			tr.StrategyID = p.StrategyID
+			tr.Timeframe = p.Timeframe
+			tr.Regime = p.Regime
+			m.openTrades[id] = tr
+		}
+	}
+	return id, nil
+}
+
+func (m *memStore) ClosePaperTrade(_ context.Context, id int64, _ float64, _ float64, _ float64, pnl, _ float64, closedAt time.Time) error {
+	delete(m.openTrades, id)
+	m.closedPnLs = append(m.closedPnLs, struct {
+		pnl    float64
+		closed time.Time
+	}{pnl: pnl, closed: closedAt})
+	return nil
+}
+
+func (m *memStore) ListOpenPaperTrades(_ context.Context) ([]models.OpenPaperTrade, error) {
+	out := make([]models.OpenPaperTrade, 0, len(m.openTrades))
+	for _, t := range m.openTrades {
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+func (m *memStore) GetPaperPnLSummary(_ context.Context, dayStartUTC time.Time) (totalClosedPnL, dailyClosedPnL float64, err error) {
+	for _, c := range m.closedPnLs {
+		totalClosedPnL += c.pnl
+		if !c.closed.Before(dayStartUTC) {
+			dailyClosedPnL += c.pnl
+		}
+	}
+	return totalClosedPnL, dailyClosedPnL, nil
+}
+
+type memFeed struct {
+	store *memStore
+}
+
+func (f *memFeed) GetOrDownload(_ context.Context, query, timeframe string, _ bool) (*models.HistoryResponse, error) {
+	for _, s := range f.store.symbols {
+		if s.ExchangePair == query || s.QueryName == query {
+			c := f.store.candles[fmt.Sprintf("%d:%s", s.ID, timeframe)]
+			return &models.HistoryResponse{Symbol: s, Timeframe: timeframe, Source: "cache", Candles: c, CandleCount: len(c)}, nil
+		}
+	}
+	return nil, fmt.Errorf("not found")
+}
+
+func TestEngine_GradingRollingStatsAndAutoDisable(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	sol := models.Symbol{ID: 1, QueryName: "solana", DisplayName: "سولانا", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	store.symbols["SOLUSDT"] = sol
+
+	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	// Seed 19 resolved losing predictions + 1 PENDING prediction that hits SL on next candle.
+	for i := 0; i < 19; i++ {
+		r := -1.0
+		rt := base.Add(time.Duration(i) * time.Hour)
+		_, _ = store.InsertPrediction(ctx, models.Prediction{
+			SymbolID:   1,
+			Timeframe:  "1h",
+			StrategyID: "trend_ob_fvg",
+			Regime:     string(strategy.RegimeTrendingUp),
+			Direction:  "LONG",
+			EntryPrice: 100,
+			StopLoss:   95,
+			TakeProfit: 112.5,
+			ExpectedRR: 2.5,
+			Status:     "LOSS",
+			ActualR:    &r,
+			ResolvedAt: &rt,
+		})
+	}
+
+	// 20th prediction is PENDING at sigTime = base + 20h, and candle at base + 21h drops below SL=95.
+	sigBytes, _ := json.Marshal(reasonPayload{SignalTime: base.Add(20 * time.Hour)})
+	p20, _ := store.InsertPrediction(ctx, models.Prediction{
+		SymbolID:   1,
+		Timeframe:  "1h",
+		StrategyID: "trend_ob_fvg",
+		Regime:     string(strategy.RegimeTrendingUp),
+		Direction:  "LONG",
+		EntryPrice: 100,
+		StopLoss:   95,
+		TakeProfit: 112.5,
+		ExpectedRR: 2.5,
+		ReasonJSON: string(sigBytes),
+		Status:     "PENDING",
+	})
+	pid := p20.ID
+	broker := NewPaperBroker(store, 10000.0)
+	_, err := broker.PlaceOrder(ctx, OrderRequest{
+		PredictionID: &pid,
+		Symbol:       sol,
+		Side:         "LONG",
+		Quantity:     15,
+		EntryPrice:   100,
+		StopLoss:     95,
+		TakeProfit:   112.5,
+		OpenedAt:     base.Add(20 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("PlaceOrder: %v", err)
+	}
+
+	store.candles["1:1h"] = []models.Candle{
+		{Timeframe: "1h", OpenTime: base.Add(20 * time.Hour), Open: 100, High: 101, Low: 99, Close: 100},
+		{Timeframe: "1h", OpenTime: base.Add(21 * time.Hour), Open: 99, High: 100, Low: 94, Close: 95}, // SL hit
+	}
+
+	eng := NewEngine(store, &memFeed{store: store}, broker, risk.NewManager(risk.DefaultConfig()))
+	eng.nowFn = func() time.Time { return base.Add(22 * time.Hour) }
+
+	if err := eng.gradePendingPredictions(ctx, base.Add(22*time.Hour)); err != nil {
+		t.Fatalf("gradePendingPredictions: %v", err)
+	}
+
+	// Check 20th prediction was graded LOSS and closed open trade.
+	preds, _ := store.ListPredictions(ctx, 1, "1h", "trend_ob_fvg", "", 1)
+	if preds[0].Status != "LOSS" || preds[0].ActualR == nil || *preds[0].ActualR >= 0 {
+		t.Fatalf("expected 20th prediction graded LOSS with negative ActualR, got %+v", preds[0])
+	}
+	openPos, _ := broker.GetOpenPositions(ctx)
+	if len(openPos) != 0 {
+		t.Fatalf("expected 0 open positions after SL hit, got %d", len(openPos))
+	}
+
+	// Check StrategyStats recalculated with SampleSize=20 and IsEnabled=false (ExpectancyR < 0.15).
+	stat, err := store.GetStrategyStat(ctx, 1, "1h", "trend_ob_fvg", string(strategy.RegimeTrendingUp))
+	if err != nil || stat == nil {
+		t.Fatalf("GetStrategyStat err=%v stat=%v", err, stat)
+	}
+	if stat.SampleSize != 20 || stat.IsEnabled || stat.ExpectancyR >= AutoDisableMinExpectancy {
+		t.Fatalf("expected auto-disabled stat (SampleSize=20, ExpectancyR<0.15, IsEnabled=false), got %+v", stat)
+	}
+}
+
+func TestEngine_KillSwitchStopsAndClosesAll(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	sol := models.Symbol{ID: 1, QueryName: "solana", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	gold := models.Symbol{ID: 2, QueryName: "gold", ExchangePair: "GC=F", AssetClass: models.AssetForex}
+	store.symbols["SOLUSDT"] = sol
+	store.symbols["GC=F"] = gold
+
+	broker := NewPaperBroker(store, 10000.0)
+	_, _ = broker.PlaceOrder(ctx, OrderRequest{Symbol: sol, Side: "LONG", Quantity: 2, EntryPrice: 100, StopLoss: 95, TakeProfit: 115})
+	_, _ = broker.PlaceOrder(ctx, OrderRequest{Symbol: gold, Side: "SHORT", Quantity: 1, EntryPrice: 2600, StopLoss: 2620, TakeProfit: 2550})
+
+	eng := NewEngine(store, &memFeed{store: store}, broker, risk.NewManager(risk.DefaultConfig()))
+	_, err := eng.Start(StartOptions{Symbols: []string{"SOLUSDT"}, Timeframes: []string{"1h"}, PollIntervalSec: 60})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	ks, err := eng.KillSwitch(ctx)
+	if err != nil {
+		t.Fatalf("KillSwitch: %v", err)
+	}
+	if ks.Status.Running || !ks.Status.KillSwitchActive {
+		t.Fatalf("expected running=false and killSwitchActive=true, got %+v", ks.Status)
+	}
+	if ks.ClosedPositions != 2 || ks.Status.OpenPositionsCount != 0 {
+		t.Fatalf("expected 2 closed positions and 0 remaining, got closed=%d open=%d", ks.ClosedPositions, ks.Status.OpenPositionsCount)
+	}
+}

@@ -55,5 +55,5 @@
 }
 
 .font-display {
-  font-family: var(--font-display), "Segoe UI", sans-serif;
+  font-family: var(--font-sans), Tahoma, "Segoe UI", sans-serif;
 }

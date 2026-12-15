@@ -1,0 +1,268 @@
+package strategy
+
+import (
+	"math"
+
+	"tradebot/internal/models"
+)
+
+// EMA computes an Exponential Moving Average aligned 1:1 with values.
+// Warmup elements before index period-1 are math.NaN().
+func EMA(values []float64, period int) []float64 {
+	n := len(values)
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = math.NaN()
+	}
+	if period <= 0 || n < period {
+		return out
+	}
+
+	sum := 0.0
+	for i := 0; i < period; i++ {
+		sum += values[i]
+	}
+	out[period-1] = sum / float64(period)
+
+	k := 2.0 / float64(period+1)
+	for i := period; i < n; i++ {
+		out[i] = values[i]*k + out[i-1]*(1.0-k)
+	}
+	return out
+}
+
+// EMACloses computes EMA over candle Close prices.
+func EMACloses(candles []models.Candle, period int) []float64 {
+	closes := make([]float64, len(candles))
+	for i, c := range candles {
+		closes[i] = c.Close
+	}
+	return EMA(closes, period)
+}
+
+// ATRSeries computes Wilder's Average True Range aligned 1:1 with candles.
+func ATRSeries(candles []models.Candle, period int) []float64 {
+	n := len(candles)
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = math.NaN()
+	}
+	if period <= 0 || n < period {
+		return out
+	}
+
+	trs := make([]float64, n)
+	for i := 0; i < n; i++ {
+		hl := candles[i].High - candles[i].Low
+		if i == 0 {
+			trs[i] = math.Max(0, hl)
+			continue
+		}
+		prev := candles[i-1].Close
+		trs[i] = math.Max(hl, math.Max(math.Abs(candles[i].High-prev), math.Abs(candles[i].Low-prev)))
+	}
+
+	sum := 0.0
+	for i := 0; i < period; i++ {
+		sum += trs[i]
+	}
+	out[period-1] = sum / float64(period)
+	for i := period; i < n; i++ {
+		out[i] = (out[i-1]*float64(period-1) + trs[i]) / float64(period)
+	}
+	return out
+}
+
+// ATR returns the latest Wilder ATR value and whether enough bars existed.
+func ATR(candles []models.Candle, period int) (float64, bool) {
+	s := ATRSeries(candles, period)
+	if len(s) == 0 {
+		return 0, false
+	}
+	v := s[len(s)-1]
+	return v, !math.IsNaN(v)
+}
+
+// ADX computes Wilder's ADX, +DI, and -DI aligned 1:1 with candles.
+func ADX(candles []models.Candle, period int) (adx, plusDI, minusDI []float64) {
+	n := len(candles)
+	adx = make([]float64, n)
+	plusDI = make([]float64, n)
+	minusDI = make([]float64, n)
+	for i := 0; i < n; i++ {
+		adx[i] = math.NaN()
+		plusDI[i] = math.NaN()
+		minusDI[i] = math.NaN()
+	}
+	if period <= 0 || n <= period*2 {
+		return adx, plusDI, minusDI
+	}
+
+	tr := make([]float64, n)
+	pdm := make([]float64, n)
+	mdm := make([]float64, n)
+	for i := 1; i < n; i++ {
+		hl := candles[i].High - candles[i].Low
+		hc := math.Abs(candles[i].High - candles[i-1].Close)
+		lc := math.Abs(candles[i].Low - candles[i-1].Close)
+		tr[i] = math.Max(hl, math.Max(hc, lc))
+
+		up := candles[i].High - candles[i-1].High
+		down := candles[i-1].Low - candles[i].Low
+		if up > down && up > 0 {
+			pdm[i] = up
+		}
+		if down > up && down > 0 {
+			mdm[i] = down
+		}
+	}
+
+	var smTR, smPlus, smMinus float64
+	for i := 1; i <= period; i++ {
+		smTR += tr[i]
+		smPlus += pdm[i]
+		smMinus += mdm[i]
+	}
+
+	dx := make([]float64, n)
+	for i := period; i < n; i++ {
+		if i > period {
+			smTR = smTR - smTR/float64(period) + tr[i]
+			smPlus = smPlus - smPlus/float64(period) + pdm[i]
+			smMinus = smMinus - smMinus/float64(period) + mdm[i]
+		}
+		if smTR > 0 {
+			plusDI[i] = 100.0 * (smPlus / smTR)
+			minusDI[i] = 100.0 * (smMinus / smTR)
+		} else {
+			plusDI[i] = 0
+			minusDI[i] = 0
+		}
+		sumDI := plusDI[i] + minusDI[i]
+		if sumDI > 0 {
+			dx[i] = 100.0 * math.Abs(plusDI[i]-minusDI[i]) / sumDI
+		}
+	}
+
+	firstADXIdx := period*2 - 1
+	dxSum := 0.0
+	for i := period; i <= firstADXIdx; i++ {
+		dxSum += dx[i]
+	}
+	adx[firstADXIdx] = dxSum / float64(period)
+	for i := firstADXIdx + 1; i < n; i++ {
+		adx[i] = (adx[i-1]*float64(period-1) + dx[i]) / float64(period)
+	}
+	return adx, plusDI, minusDI
+}
+
+// LatestADX returns the most recent ADX, +DI, and -DI values.
+func LatestADX(candles []models.Candle, period int) (adx, plusDI, minusDI float64, ok bool) {
+	a, p, m := ADX(candles, period)
+	if len(a) == 0 {
+		return 0, 0, 0, false
+	}
+	last := len(a) - 1
+	if math.IsNaN(a[last]) {
+		return 0, 0, 0, false
+	}
+	return a[last], p[last], m[last], true
+}
+
+// RSI computes Wilder's Relative Strength Index aligned 1:1 with candles.
+func RSI(candles []models.Candle, period int) []float64 {
+	n := len(candles)
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = math.NaN()
+	}
+	if period <= 0 || n <= period {
+		return out
+	}
+
+	var gainSum, lossSum float64
+	for i := 1; i <= period; i++ {
+		delta := candles[i].Close - candles[i-1].Close
+		if delta > 0 {
+			gainSum += delta
+		} else {
+			lossSum -= delta
+		}
+	}
+	avgGain := gainSum / float64(period)
+	avgLoss := lossSum / float64(period)
+
+	calcRSI := func(g, l float64) float64 {
+		if l == 0 {
+			if g == 0 {
+				return 50.0
+			}
+			return 100.0
+		}
+		if g == 0 {
+			return 0.0
+		}
+		rs := g / l
+		return 100.0 - 100.0/(1.0+rs)
+	}
+
+	out[period] = calcRSI(avgGain, avgLoss)
+	for i := period + 1; i < n; i++ {
+		delta := candles[i].Close - candles[i-1].Close
+		gain, loss := 0.0, 0.0
+		if delta > 0 {
+			gain = delta
+		} else {
+			loss = -delta
+		}
+		avgGain = (avgGain*float64(period-1) + gain) / float64(period)
+		avgLoss = (avgLoss*float64(period-1) + loss) / float64(period)
+		out[i] = calcRSI(avgGain, avgLoss)
+	}
+	return out
+}
+
+// LatestRSI returns the latest RSI value.
+func LatestRSI(candles []models.Candle, period int) (float64, bool) {
+	r := RSI(candles, period)
+	if len(r) == 0 {
+		return 0, false
+	}
+	v := r[len(r)-1]
+	return v, !math.IsNaN(v)
+}
+
+// BollingerBands computes Upper, Middle (SMA), and Lower bands over Close prices.
+func BollingerBands(candles []models.Candle, period int, mult float64) (upper, middle, lower []float64) {
+	n := len(candles)
+	upper = make([]float64, n)
+	middle = make([]float64, n)
+	lower = make([]float64, n)
+	for i := 0; i < n; i++ {
+		upper[i] = math.NaN()
+		middle[i] = math.NaN()
+		lower[i] = math.NaN()
+	}
+	if period <= 0 || n < period {
+		return upper, middle, lower
+	}
+
+	for i := period - 1; i < n; i++ {
+		sum := 0.0
+		for j := i - period + 1; j <= i; j++ {
+			sum += candles[j].Close
+		}
+		sma := sum / float64(period)
+
+		varSq := 0.0
+		for j := i - period + 1; j <= i; j++ {
+			diff := candles[j].Close - sma
+			varSq += diff * diff
+		}
+		sd := math.Sqrt(varSq / float64(period))
+		middle[i] = sma
+		upper[i] = sma + mult*sd
+		lower[i] = sma - mult*sd
+	}
+	return upper, middle, lower
+}

@@ -51,7 +51,10 @@ func (c *Client) ValidatePair(ctx context.Context, pair string) (bool, error) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return false, nil
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("binance exchangeInfo %s: %s", resp.Status, string(body))
 	}
 	var info struct {
 		Symbols []struct {

@@ -1,0 +1,944 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"tradebot/internal/market"
+	"tradebot/internal/models"
+	"tradebot/internal/priceaction"
+	"tradebot/internal/risk"
+	"tradebot/internal/strategy"
+)
+
+const (
+	RollingStatsWindow       = 40
+	AutoDisableMinSamples    = 20
+	AutoDisableMinExpectancy = 0.15
+	MaxPredictionHoldBars    = 72
+	MaxDecisionLogs          = 30
+)
+
+var (
+	DefaultWatchSymbols    = []string{"SOLUSDT", "BTCUSDT", "ETHUSDT", "GC=F", "EURUSD=X"}
+	DefaultWatchTimeframes = []string{"15m", "1h"}
+)
+
+type EngineStore interface {
+	TradeStore
+	FindSymbolByQuery(ctx context.Context, query string) (*models.Symbol, error)
+	GetCandles(ctx context.Context, symbolID int64, timeframe string) ([]models.Candle, error)
+	GetDatasetMeta(ctx context.Context, symbolID int64, timeframe string) (*models.DatasetMeta, error)
+	InsertPrediction(ctx context.Context, p models.Prediction) (models.Prediction, error)
+	ResolvePrediction(ctx context.Context, id int64, status string, actualR, mfe, mae float64, resolvedAt time.Time) error
+	ListPendingPredictions(ctx context.Context) ([]models.Prediction, error)
+	ListPredictions(ctx context.Context, symbolID int64, timeframe, strategyID, status string, limit int) ([]models.Prediction, error)
+	ListResolvedPredictionsWindow(ctx context.Context, symbolID int64, timeframe, strategyID, regime string, limit int) ([]models.Prediction, error)
+	GetStrategyStat(ctx context.Context, symbolID int64, timeframe, strategyID, regime string) (*models.StrategyStat, error)
+	UpsertStrategyStat(ctx context.Context, st models.StrategyStat) (models.StrategyStat, error)
+	ListStrategyStats(ctx context.Context, symbolID int64, timeframe, strategyID string) ([]models.StrategyStat, error)
+}
+
+type HistoryFetcher interface {
+	GetOrDownload(ctx context.Context, query, timeframe string, forceRefresh bool) (*models.HistoryResponse, error)
+}
+
+type StartOptions struct {
+	Symbols         []string `json:"symbols"`
+	Timeframes      []string `json:"timeframes"`
+	PollIntervalSec int      `json:"pollIntervalSec"`
+}
+
+type DecisionLog struct {
+	Time       time.Time `json:"time"`
+	Symbol     string    `json:"symbol"`
+	Timeframe  string    `json:"timeframe"`
+	StrategyID string    `json:"strategyId"`
+	Action     string    `json:"action"` // "OPENED" | "SKIPPED" | "RESOLVED" | "KILL_SWITCH"
+	Reason     string    `json:"reason"`
+}
+
+type Status struct {
+	Running           bool              `json:"running"`
+	Mode              string            `json:"mode"`
+	KillSwitchActive  bool              `json:"killSwitchActive"`
+	Equity            float64           `json:"equity"`
+	CashEquity        float64           `json:"cashEquity"`
+	UnrealizedPnL     float64           `json:"unrealizedPnl"`
+	DailyPnLPct       float64           `json:"dailyPnlPct"`
+	OpenPositionsCount int              `json:"openPositionsCount"`
+	OpenPositions     []Position        `json:"openPositions"`
+	WatchedSymbols    []string          `json:"watchedSymbols"`
+	WatchedTimeframes []string          `json:"watchedTimeframes"`
+	ActiveRegimes     map[string]string `json:"activeRegimes"`
+	LastTickAt        *time.Time        `json:"lastTickAt,omitempty"`
+	LastError         string            `json:"lastError,omitempty"`
+	RecentDecisions   []DecisionLog     `json:"recentDecisions"`
+}
+
+type KillSwitchResponse struct {
+	Status          Status `json:"status"`
+	ClosedPositions int    `json:"closedPositions"`
+}
+
+type reasonPayload struct {
+	Reasons    []string  `json:"reasons"`
+	SignalTime time.Time `json:"signalTime"`
+	BlockedBy  string    `json:"blockedBy,omitempty"`
+}
+
+type Engine struct {
+	store   EngineStore
+	feed    HistoryFetcher
+	broker  *PaperBroker
+	riskMgr *risk.Manager
+	nowFn   func() time.Time
+
+	mu                sync.Mutex
+	tickMu            sync.Mutex
+	running           bool
+	killSwitchActive  bool
+	cancel            context.CancelFunc
+	doneCh            chan struct{}
+	watchedSymbols    []string
+	watchedTimeframes []string
+	pollInterval      time.Duration
+	activeRegimes     map[string]string
+	lastEvaluatedBar  map[string]time.Time
+	lastTickAt        *time.Time
+	lastError         string
+	decisions         []DecisionLog
+}
+
+func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, riskMgr *risk.Manager) *Engine {
+	if broker == nil {
+		broker = NewPaperBroker(store, 10000.0)
+	}
+	if riskMgr == nil {
+		riskMgr = risk.NewManager(risk.DefaultConfig())
+	}
+	return &Engine{
+		store:             store,
+		feed:              feed,
+		broker:            broker,
+		riskMgr:           riskMgr,
+		nowFn:             func() time.Time { return time.Now().UTC() },
+		watchedSymbols:    append([]string(nil), DefaultWatchSymbols...),
+		watchedTimeframes: append([]string(nil), DefaultWatchTimeframes...),
+		pollInterval:      30 * time.Second,
+		activeRegimes:     make(map[string]string),
+		lastEvaluatedBar:  make(map[string]time.Time),
+		decisions:         make([]DecisionLog, 0, MaxDecisionLogs),
+	}
+}
+
+func (e *Engine) Start(opts StartOptions) (Status, error) {
+	e.mu.Lock()
+	if e.running {
+		e.mu.Unlock()
+		return e.Status(context.Background())
+	}
+
+	if len(opts.Symbols) > 0 {
+		cleaned := make([]string, 0, len(opts.Symbols))
+		for _, s := range opts.Symbols {
+			if t := strings.TrimSpace(s); t != "" {
+				cleaned = append(cleaned, t)
+			}
+		}
+		if len(cleaned) > 0 {
+			e.watchedSymbols = cleaned
+		}
+	}
+	if len(opts.Timeframes) > 0 {
+		cleanedTF := make([]string, 0, len(opts.Timeframes))
+		for _, tf := range opts.Timeframes {
+			if canon, ok := market.CanonicalTimeframe(tf); ok {
+				cleanedTF = append(cleanedTF, canon)
+			}
+		}
+		if len(cleanedTF) > 0 {
+			e.watchedTimeframes = cleanedTF
+		}
+	}
+	if opts.PollIntervalSec > 0 {
+		e.pollInterval = time.Duration(opts.PollIntervalSec) * time.Second
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	e.cancel = cancel
+	e.doneCh = doneCh
+	e.running = true
+	e.killSwitchActive = false
+	e.lastError = ""
+	interval := e.pollInterval
+	e.mu.Unlock()
+
+	go e.workerLoop(ctx, doneCh, interval)
+	return e.Status(context.Background())
+}
+
+func (e *Engine) Stop() (Status, error) {
+	e.mu.Lock()
+	if !e.running {
+		e.mu.Unlock()
+		return e.Status(context.Background())
+	}
+	cancel := e.cancel
+	doneCh := e.doneCh
+	e.running = false
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
+	return e.Status(context.Background())
+}
+
+func (e *Engine) KillSwitch(ctx context.Context) (KillSwitchResponse, error) {
+	e.mu.Lock()
+	e.killSwitchActive = true
+	cancel := e.cancel
+	doneCh := e.doneCh
+	wasRunning := e.running
+	e.running = false
+	e.mu.Unlock()
+
+	if wasRunning && cancel != nil {
+		cancel()
+	}
+	if wasRunning && doneCh != nil {
+		<-doneCh
+	}
+
+	e.tickMu.Lock()
+	defer e.tickMu.Unlock()
+
+	openPos, err := e.broker.GetOpenPositions(ctx)
+	if err != nil {
+		return KillSwitchResponse{}, err
+	}
+
+	now := e.nowFn()
+	closedCount := 0
+	for _, pos := range openPos {
+		exitPrice := pos.CurrentPrice
+		if exitPrice <= 0 {
+			exitPrice = pos.EntryPrice
+		}
+		trade, closeErr := e.broker.ClosePosition(ctx, pos.TradeID, exitPrice, now, "KILL_SWITCH")
+		if closeErr != nil {
+			return KillSwitchResponse{}, closeErr
+		}
+		closedCount++
+		if pos.PredictionID != nil {
+			_ = e.store.ResolvePrediction(ctx, *pos.PredictionID, "EXPIRED", trade.PnLR, 0, 0, now)
+		}
+	}
+
+	e.logDecision(DecisionLog{
+		Time:      now,
+		Symbol:    "ALL",
+		Action:    "KILL_SWITCH",
+		Reason:    fmt.Sprintf("kill-switch triggered: stopped worker and closed %d open paper position(s)", closedCount),
+	})
+
+	status, err := e.Status(ctx)
+	return KillSwitchResponse{
+		Status:          status,
+		ClosedPositions: closedCount,
+	}, err
+}
+
+func (e *Engine) Status(ctx context.Context) (Status, error) {
+	bal, err := e.broker.GetBalance(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	openPos, err := e.broker.GetOpenPositions(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+
+	dailyPct := risk.DailyDrawdownPct(bal.Equity, bal.DailyClosedPnL, bal.UnrealizedPnL)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	regimes := make(map[string]string, len(e.activeRegimes))
+	for k, v := range e.activeRegimes {
+		regimes[k] = v
+	}
+	decisions := make([]DecisionLog, len(e.decisions))
+	copy(decisions, e.decisions)
+
+	return Status{
+		Running:            e.running,
+		Mode:               "PAPER",
+		KillSwitchActive:   e.killSwitchActive,
+		Equity:             bal.Equity,
+		CashEquity:         bal.CashEquity,
+		UnrealizedPnL:      bal.UnrealizedPnL,
+		DailyPnLPct:        dailyPct,
+		OpenPositionsCount: len(openPos),
+		OpenPositions:      openPos,
+		WatchedSymbols:     append([]string(nil), e.watchedSymbols...),
+		WatchedTimeframes:  append([]string(nil), e.watchedTimeframes...),
+		ActiveRegimes:      regimes,
+		LastTickAt:         e.lastTickAt,
+		LastError:          e.lastError,
+		RecentDecisions:    decisions,
+	}, nil
+}
+
+func (e *Engine) workerLoop(ctx context.Context, doneCh chan struct{}, pollInterval time.Duration) {
+	defer close(doneCh)
+
+	if err := e.RunTick(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("engine initial tick error: %v", err)
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := e.RunTick(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("engine tick error: %v", err)
+			}
+		}
+	}
+}
+
+// RunTick refreshes latest candles, grades pending predictions/positions, updates
+// rolling StrategyStats, and evaluates strategies on newly closed candles.
+func (e *Engine) RunTick(ctx context.Context) error {
+	e.tickMu.Lock()
+	defer e.tickMu.Unlock()
+
+	e.mu.Lock()
+	if e.killSwitchActive {
+		e.mu.Unlock()
+		return nil
+	}
+	symbols := append([]string(nil), e.watchedSymbols...)
+	timeframes := append([]string(nil), e.watchedTimeframes...)
+	e.mu.Unlock()
+
+	now := e.nowFn()
+	datasets := make(map[string]*models.HistoryResponse)
+	var btcByTF = make(map[string][]models.Candle)
+	var tickErrs []string
+
+	// 1. Refresh / load candles for each watched symbol & timeframe.
+	for _, symQuery := range symbols {
+		for _, tf := range timeframes {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			needsRefresh := e.needsCandleRefresh(ctx, symQuery, tf, now)
+			hist, err := e.feed.GetOrDownload(ctx, symQuery, tf, needsRefresh)
+			if err != nil {
+				// Fall back to existing SQL Server cache if upstream refresh temporarily fails.
+				if needsRefresh {
+					if cachedHist, cErr := e.feed.GetOrDownload(ctx, symQuery, tf, false); cErr == nil {
+						hist = cachedHist
+					}
+				}
+				if hist == nil {
+					tickErrs = append(tickErrs, fmt.Sprintf("%s %s: %v", symQuery, tf, err))
+					continue
+				}
+			}
+			if len(hist.Candles) > 0 {
+				e.broker.SetMarkPrice(hist.Symbol.ExchangePair, hist.Candles[len(hist.Candles)-1].Close)
+			}
+			key := hist.Symbol.ExchangePair + ":" + tf
+			datasets[key] = hist
+			if strings.EqualFold(hist.Symbol.ExchangePair, "BTCUSDT") {
+				btcByTF[tf] = hist.Candles
+			}
+		}
+	}
+
+	// Ensure BTCUSDT candles are available for crypto macro alignment even if not in custom watchlist.
+	for _, tf := range timeframes {
+		if _, ok := btcByTF[tf]; !ok {
+			if btcSym, err := e.store.FindSymbolByQuery(ctx, "BTCUSDT"); err == nil && btcSym != nil {
+				if bc, cErr := e.store.GetCandles(ctx, btcSym.ID, tf); cErr == nil && len(bc) > 0 {
+					btcByTF[tf] = bc
+				}
+			}
+		}
+	}
+
+	// 2. Grade open PENDING predictions & open PaperBroker positions and update StrategyStats.
+	if err := e.gradePendingPredictions(ctx, now); err != nil {
+		tickErrs = append(tickErrs, fmt.Sprintf("grade predictions: %v", err))
+	}
+
+	// 3. Evaluate strategies on newly closed candles.
+	events := loadEconomicEventsFromEnv()
+	for _, hist := range datasets {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := e.evaluateDataset(ctx, hist.Symbol, hist.Timeframe, hist.Candles, btcByTF[hist.Timeframe], events, now); err != nil {
+			tickErrs = append(tickErrs, fmt.Sprintf("evaluate %s %s: %v", hist.Symbol.ExchangePair, hist.Timeframe, err))
+		}
+	}
+
+	e.mu.Lock()
+	t := now
+	e.lastTickAt = &t
+	e.lastError = strings.Join(tickErrs, "; ")
+	e.mu.Unlock()
+
+	return nil
+}
+
+func (e *Engine) needsCandleRefresh(ctx context.Context, symQuery, tf string, now time.Time) bool {
+	res, ok := market.Resolve(symQuery)
+	if !ok {
+		return false
+	}
+	sym, err := e.store.FindSymbolByQuery(ctx, res.ExchangePair)
+	if err != nil || sym == nil {
+		return true
+	}
+	meta, err := e.store.GetDatasetMeta(ctx, sym.ID, tf)
+	if err != nil || meta == nil || meta.LastOpenTime == nil {
+		return true
+	}
+	dur := timeframeDuration(tf)
+	return now.Sub(meta.LastOpenTime.UTC()) >= dur
+}
+
+func (e *Engine) evaluateDataset(
+	ctx context.Context,
+	sym models.Symbol,
+	tf string,
+	candles []models.Candle,
+	btcCandles []models.Candle,
+	events []strategy.EconomicEvent,
+	now time.Time,
+) error {
+	dur := timeframeDuration(tf)
+	closed := candles
+	if len(closed) >= 2 && closed[len(closed)-1].OpenTime.UTC().Add(dur).After(now) {
+		closed = closed[:len(closed)-1]
+	}
+	if len(closed) < 30 {
+		return nil
+	}
+
+	signalBar := closed[len(closed)-1]
+	key := sym.ExchangePair + ":" + tf
+
+	e.mu.Lock()
+	prevBar, seen := e.lastEvaluatedBar[key]
+	e.mu.Unlock()
+	if seen && !signalBar.OpenTime.After(prevBar) {
+		return nil
+	}
+
+	winStart := len(closed) - 300
+	if winStart < 0 {
+		winStart = 0
+	}
+	window := closed[winStart:]
+
+	regRes := strategy.ClassifyRegime(window)
+	pa := priceaction.AnalyzeDefault(window, tf)
+
+	e.mu.Lock()
+	e.activeRegimes[key] = string(regRes.Regime)
+	e.lastEvaluatedBar[key] = signalBar.OpenTime
+	e.mu.Unlock()
+
+	filter := strategy.NewMacroFundamentalFilter(events, btcCandles)
+
+	for _, st := range strategy.AllStrategies() {
+		if !strategy.RegimeAllowed(st, regRes.Regime) {
+			continue
+		}
+		sig := st.Evaluate(window, pa, regRes.Regime)
+		if sig == nil {
+			continue
+		}
+
+		// Prevent duplicate prediction for the exact same candle & strategy across restarts.
+		if recent, err := e.store.ListPredictions(ctx, sym.ID, tf, st.ID(), "", 1); err == nil && len(recent) > 0 {
+			if parseSignalTime(recent[0]).Equal(sig.SignalTime.UTC()) {
+				continue
+			}
+		}
+
+		blockedBy := ""
+
+		// 1. Fundamental filter check.
+		if allowed, reason := filter.AllowSignal(ctx, sym, sig.Direction, now); !allowed {
+			blockedBy = "fundamental: " + reason
+		}
+
+		// 2. Experience / Self-Correction Auto-Disable Gate.
+		if blockedBy == "" {
+			stat, err := e.store.GetStrategyStat(ctx, sym.ID, tf, st.ID(), string(sig.Regime))
+			if err != nil {
+				return err
+			}
+			if stat != nil && stat.SampleSize >= AutoDisableMinSamples && stat.ExpectancyR < AutoDisableMinExpectancy {
+				if stat.IsEnabled {
+					stat.IsEnabled = false
+					_, _ = e.store.UpsertStrategyStat(ctx, *stat)
+				}
+				blockedBy = fmt.Sprintf("auto-disabled: rolling sample=%d >= %d and expectancyR=%.3f < %.2f",
+					stat.SampleSize, AutoDisableMinSamples, stat.ExpectancyR, AutoDisableMinExpectancy)
+			} else if stat != nil && !stat.IsEnabled && stat.SampleSize >= AutoDisableMinSamples {
+				blockedBy = fmt.Sprintf("auto-disabled: expectancyR=%.3f < %.2f", stat.ExpectancyR, AutoDisableMinExpectancy)
+			}
+		}
+
+		// 3. Risk Manager Gate.
+		var qty float64
+		if blockedBy == "" {
+			bal, err := e.broker.GetBalance(ctx)
+			if err != nil {
+				return err
+			}
+			openPos, err := e.broker.GetOpenPositions(ctx)
+			if err != nil {
+				return err
+			}
+			riskPositions := make([]risk.OpenPosition, 0, len(openPos))
+			for _, p := range openPos {
+				riskPositions = append(riskPositions, risk.OpenPosition{Symbol: p.Symbol, Side: p.Side})
+			}
+			rCheck := e.riskMgr.EvaluateOrder(risk.OrderCheckRequest{
+				Symbol:             sym,
+				Direction:          string(sig.Direction),
+				EntryPrice:         sig.EntryPrice,
+				StopLoss:           sig.StopLoss,
+				TakeProfit:         sig.TakeProfit,
+				ExpectedRR:         sig.ExpectedRR,
+				Confidence:         sig.Confidence,
+				Equity:             bal.Equity,
+				DailyClosedPnL:     bal.DailyClosedPnL,
+				DailyUnrealizedPnL: bal.UnrealizedPnL,
+				OpenPositions:      riskPositions,
+				Now:                now,
+			})
+			if !rCheck.Approved {
+				blockedBy = "risk: " + rCheck.Reason
+			} else {
+				qty = rCheck.Quantity
+			}
+		}
+
+		reasonBytes, _ := json.Marshal(reasonPayload{
+			Reasons:    sig.Reasons,
+			SignalTime: sig.SignalTime.UTC(),
+			BlockedBy:  blockedBy,
+		})
+
+		pred, err := e.store.InsertPrediction(ctx, models.Prediction{
+			SymbolID:   sym.ID,
+			Timeframe:  tf,
+			StrategyID: st.ID(),
+			Regime:     string(sig.Regime),
+			Direction:  string(sig.Direction),
+			EntryPrice: sig.EntryPrice,
+			StopLoss:   sig.StopLoss,
+			TakeProfit: sig.TakeProfit,
+			ExpectedRR: sig.ExpectedRR,
+			Confidence: sig.Confidence,
+			ReasonJSON: string(reasonBytes),
+			Status:     "PENDING",
+		})
+		if err != nil {
+			return err
+		}
+
+		if blockedBy == "" {
+			pid := pred.ID
+			_, err := e.broker.PlaceOrder(ctx, OrderRequest{
+				PredictionID: &pid,
+				Symbol:       sym,
+				Side:         string(sig.Direction),
+				Quantity:     qty,
+				EntryPrice:   sig.EntryPrice,
+				StopLoss:     sig.StopLoss,
+				TakeProfit:   sig.TakeProfit,
+				OpenedAt:     now,
+			})
+			if err != nil {
+				return err
+			}
+			e.logDecision(DecisionLog{
+				Time:       now,
+				Symbol:     sym.ExchangePair,
+				Timeframe:  tf,
+				StrategyID: st.ID(),
+				Action:     "OPENED",
+				Reason:     fmt.Sprintf("%s %s entry=%.4f sl=%.4f tp=%.4f rr=%.2f", sig.Direction, sig.Regime, sig.EntryPrice, sig.StopLoss, sig.TakeProfit, sig.ExpectedRR),
+			})
+		} else {
+			e.logDecision(DecisionLog{
+				Time:       now,
+				Symbol:     sym.ExchangePair,
+				Timeframe:  tf,
+				StrategyID: st.ID(),
+				Action:     "SKIPPED",
+				Reason:     blockedBy,
+			})
+		}
+	}
+
+	return nil
+}
+
+func (e *Engine) gradePendingPredictions(ctx context.Context, now time.Time) error {
+	pending, err := e.store.ListPendingPredictions(ctx)
+	if err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	openPositions, err := e.broker.GetOpenPositions(ctx)
+	if err != nil {
+		return err
+	}
+	posByPred := make(map[int64]Position)
+	for _, p := range openPositions {
+		if p.PredictionID != nil {
+			posByPred[*p.PredictionID] = p
+		}
+	}
+
+	candleCache := make(map[string][]models.Candle)
+	type statKey struct {
+		symbolID   int64
+		timeframe  string
+		strategyID string
+		regime     string
+	}
+	dirtyStats := make(map[statKey]struct{})
+
+	for _, p := range pending {
+		ck := fmt.Sprintf("%d:%s", p.SymbolID, p.Timeframe)
+		candles, ok := candleCache[ck]
+		if !ok {
+			loaded, cErr := e.store.GetCandles(ctx, p.SymbolID, p.Timeframe)
+			if cErr != nil {
+				return cErr
+			}
+			candles = loaded
+			candleCache[ck] = candles
+		}
+		if len(candles) == 0 {
+			continue
+		}
+
+		sigTime := parseSignalTime(p)
+		riskDist := math.Abs(p.EntryPrice - p.StopLoss)
+		if riskDist <= 0 {
+			continue
+		}
+
+		var (
+			resolved    bool
+			status      string
+			exitPrice   float64
+			resolvedAt  time.Time
+			mfe, mae    float64
+			barsElapsed int
+		)
+
+		for _, c := range candles {
+			if !c.OpenTime.After(sigTime) {
+				continue
+			}
+			barsElapsed++
+			if p.Direction == "LONG" {
+				if fav := (c.High - p.EntryPrice) / riskDist; fav > mfe {
+					mfe = fav
+				}
+				if adv := (p.EntryPrice - c.Low) / riskDist; adv > mae {
+					mae = adv
+				}
+				// Conservative SL-first check if both SL and TP hit on the same bar.
+				if c.Low <= p.StopLoss {
+					resolved, status, exitPrice, resolvedAt = true, "LOSS", p.StopLoss, c.OpenTime.UTC()
+					break
+				}
+				if c.High >= p.TakeProfit {
+					resolved, status, exitPrice, resolvedAt = true, "WIN", p.TakeProfit, c.OpenTime.UTC()
+					break
+				}
+			} else {
+				if fav := (p.EntryPrice - c.Low) / riskDist; fav > mfe {
+					mfe = fav
+				}
+				if adv := (c.High - p.EntryPrice) / riskDist; adv > mae {
+					mae = adv
+				}
+				if c.High >= p.StopLoss {
+					resolved, status, exitPrice, resolvedAt = true, "LOSS", p.StopLoss, c.OpenTime.UTC()
+					break
+				}
+				if c.Low <= p.TakeProfit {
+					resolved, status, exitPrice, resolvedAt = true, "WIN", p.TakeProfit, c.OpenTime.UTC()
+					break
+				}
+			}
+
+			if barsElapsed >= MaxPredictionHoldBars {
+				resolved, status, exitPrice, resolvedAt = true, "EXPIRED", c.Close, c.OpenTime.UTC()
+				break
+			}
+		}
+
+		if !resolved {
+			continue
+		}
+
+		actualR := (exitPrice - p.EntryPrice) / riskDist
+		if p.Direction == "SHORT" {
+			actualR = (p.EntryPrice - exitPrice) / riskDist
+		}
+
+		if pos, hasPos := posByPred[p.ID]; hasPos {
+			trade, closeErr := e.broker.ClosePosition(ctx, pos.TradeID, exitPrice, resolvedAt, status)
+			if closeErr != nil {
+				return closeErr
+			}
+			actualR = trade.PnLR
+		}
+
+		if err := e.store.ResolvePrediction(ctx, p.ID, status, actualR, mfe, mae, resolvedAt); err != nil {
+			return err
+		}
+
+		e.logDecision(DecisionLog{
+			Time:       now,
+			Symbol:     p.ExchangePair,
+			Timeframe:  p.Timeframe,
+			StrategyID: p.StrategyID,
+			Action:     "RESOLVED",
+			Reason:     fmt.Sprintf("%s %s actualR=%.2f mfe=%.2f mae=%.2f", p.Direction, status, actualR, mfe, mae),
+		})
+
+		dirtyStats[statKey{
+			symbolID:   p.SymbolID,
+			timeframe:  p.Timeframe,
+			strategyID: p.StrategyID,
+			regime:     p.Regime,
+		}] = struct{}{}
+	}
+
+	for sk := range dirtyStats {
+		if err := e.recalculateStrategyStat(ctx, sk.symbolID, sk.timeframe, sk.strategyID, sk.regime); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (e *Engine) recalculateStrategyStat(ctx context.Context, symbolID int64, timeframe, strategyID, regime string) error {
+	preds, err := e.store.ListResolvedPredictionsWindow(ctx, symbolID, timeframe, strategyID, regime, RollingStatsWindow)
+	if err != nil {
+		return err
+	}
+	if len(preds) == 0 {
+		return nil
+	}
+
+	// Process oldest-to-newest for drawdown calculation.
+	sort.Slice(preds, func(i, j int) bool {
+		ti, tj := preds[i].CreatedAt, preds[j].CreatedAt
+		if preds[i].ResolvedAt != nil {
+			ti = *preds[i].ResolvedAt
+		}
+		if preds[j].ResolvedAt != nil {
+			tj = *preds[j].ResolvedAt
+		}
+		if ti.Equal(tj) {
+			return preds[i].ID < preds[j].ID
+		}
+		return ti.Before(tj)
+	})
+
+	var (
+		wins, losses              int
+		sumWinR, sumAbsLossR      float64
+		cumR, peakR, maxDrawdownR float64
+	)
+
+	for _, p := range preds {
+		r := 0.0
+		if p.ActualR != nil {
+			r = *p.ActualR
+		}
+		if r > 0 {
+			wins++
+			sumWinR += r
+		} else {
+			losses++
+			sumAbsLossR += math.Abs(r)
+		}
+		cumR += r
+		if cumR > peakR {
+			peakR = cumR
+		}
+		if dd := peakR - cumR; dd > maxDrawdownR {
+			maxDrawdownR = dd
+		}
+	}
+
+	n := len(preds)
+	pWin := float64(wins) / float64(n)
+	pLoss := float64(losses) / float64(n)
+	avgWinR := 0.0
+	if wins > 0 {
+		avgWinR = sumWinR / float64(wins)
+	}
+	avgLossR := 0.0
+	if losses > 0 {
+		avgLossR = sumAbsLossR / float64(losses)
+	}
+	expectancyR := pWin*avgWinR - pLoss*avgLossR
+
+	pf := 0.0
+	if sumAbsLossR > 0 {
+		pf = sumWinR / sumAbsLossR
+	} else if sumWinR > 0 {
+		pf = 99.99
+	}
+
+	enabled := true
+	if n >= AutoDisableMinSamples && expectancyR < AutoDisableMinExpectancy {
+		enabled = false
+	}
+
+	_, err = e.store.UpsertStrategyStat(ctx, models.StrategyStat{
+		SymbolID:     symbolID,
+		Timeframe:    timeframe,
+		StrategyID:   strategyID,
+		Regime:       regime,
+		SampleSize:   n,
+		WinRate:      pWin,
+		AvgWinR:      avgWinR,
+		AvgLossR:     avgLossR,
+		ExpectancyR:  expectancyR,
+		ProfitFactor: pf,
+		MaxDrawdownR: maxDrawdownR,
+		IsEnabled:    enabled,
+	})
+	return err
+}
+
+func (e *Engine) ListPredictions(ctx context.Context, symbolQuery, timeframe, strategyID, status string, limit int) ([]models.Prediction, error) {
+	var symbolID int64
+	if q := strings.TrimSpace(symbolQuery); q != "" {
+		if res, ok := market.Resolve(q); ok {
+			sym, err := e.store.FindSymbolByQuery(ctx, res.ExchangePair)
+			if err != nil {
+				return nil, err
+			}
+			if sym == nil {
+				return []models.Prediction{}, nil
+			}
+			symbolID = sym.ID
+		}
+	}
+	return e.store.ListPredictions(ctx, symbolID, timeframe, strategyID, status, limit)
+}
+
+func (e *Engine) ListStrategyStats(ctx context.Context, symbolQuery, timeframe, strategyID string) ([]models.StrategyStat, error) {
+	var symbolID int64
+	if q := strings.TrimSpace(symbolQuery); q != "" {
+		if res, ok := market.Resolve(q); ok {
+			sym, err := e.store.FindSymbolByQuery(ctx, res.ExchangePair)
+			if err != nil {
+				return nil, err
+			}
+			if sym == nil {
+				return []models.StrategyStat{}, nil
+			}
+			symbolID = sym.ID
+		}
+	}
+	return e.store.ListStrategyStats(ctx, symbolID, timeframe, strategyID)
+}
+
+func (e *Engine) logDecision(d DecisionLog) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.decisions = append([]DecisionLog{d}, e.decisions...)
+	if len(e.decisions) > MaxDecisionLogs {
+		e.decisions = e.decisions[:MaxDecisionLogs]
+	}
+}
+
+func parseSignalTime(p models.Prediction) time.Time {
+	var payload reasonPayload
+	if p.ReasonJSON != "" && json.Unmarshal([]byte(p.ReasonJSON), &payload) == nil && !payload.SignalTime.IsZero() {
+		return payload.SignalTime.UTC()
+	}
+	return p.CreatedAt.UTC()
+}
+
+func timeframeDuration(tf string) time.Duration {
+	switch tf {
+	case "1m":
+		return time.Minute
+	case "5m":
+		return 5 * time.Minute
+	case "15m":
+		return 15 * time.Minute
+	case "30m":
+		return 30 * time.Minute
+	case "1h":
+		return time.Hour
+	case "4h":
+		return 4 * time.Hour
+	case "1d":
+		return 24 * time.Hour
+	case "1w":
+		return 7 * 24 * time.Hour
+	case "1mo":
+		return 30 * 24 * time.Hour
+	default:
+		return time.Hour
+	}
+}
+
+func loadEconomicEventsFromEnv() []strategy.EconomicEvent {
+	path := strings.TrimSpace(os.Getenv("ECONOMIC_CALENDAR_PATH"))
+	if path == "" {
+		return nil
+	}
+	events, err := strategy.LoadEventsFromFile(path)
+	if err != nil {
+		return nil
+	}
+	return events
+}

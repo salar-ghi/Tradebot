@@ -1,0 +1,57 @@
+"use client";
+
+import { useState } from "react";
+import { Bot, CandlestickChart } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { BotDashboard } from "@/components/bot-dashboard";
+import { MarketTerminal } from "@/components/market-terminal";
+
+type Tab = "chart" | "bot";
+
+export function TradingWorkspace() {
+  const [tab, setTab] = useState<Tab>("chart");
+
+  return (
+    <div className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 px-4 py-8 sm:px-6 lg:px-8">
+      <header className="flex flex-col justify-between gap-4 border-b border-slate-200/80 pb-4 sm:flex-row sm:items-end">
+        <div className="flex flex-col gap-1.5">
+          <p className="text-sm font-semibold text-emerald-700">تریدبات</p>
+          <h1 className="font-display text-3xl font-semibold tracking-tight text-slate-900 sm:text-4xl">
+            {tab === "chart" ? "ترمینال تاریخچه بازار" : "داشبورد ربات معامله‌گر"}
+          </h1>
+          <p className="max-w-2xl text-sm text-slate-600 sm:text-base">
+            {tab === "chart"
+              ? "دریافت یک‌باره تاریخچه کندل‌های رمزارز، طلا و فارکس در SQL Server و تحلیل پرایس اکشن."
+              : "مدیریت معامله آزمایشی خودکار (Paper)، کنترل ریسک، توقف اضطراری و ژورنال خودارزیابی استراتژی‌ها."}
+          </p>
+        </div>
+
+        <nav className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white/80 p-1 shadow-sm">
+          <Button
+            type="button"
+            size="sm"
+            variant={tab === "chart" ? "default" : "ghost"}
+            onClick={() => setTab("chart")}
+            className="gap-1.5"
+          >
+            <CandlestickChart className="h-4 w-4" />
+            ترمینال نمودار
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={tab === "bot" ? "default" : "ghost"}
+            onClick={() => setTab("bot")}
+            className="gap-1.5"
+          >
+            <Bot className="h-4 w-4" />
+            ربات معامله‌گر
+          </Button>
+        </nav>
+      </header>
+
+      {tab === "chart" ? <MarketTerminal embedded /> : <BotDashboard />}
+    </div>
+  );
+}

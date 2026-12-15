@@ -75,6 +75,89 @@ func (s *Store) Migrate(ctx context.Context) error {
 			CONSTRAINT FK_DatasetMeta_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id),
 			CONSTRAINT UQ_DatasetMeta_Symbol_TF UNIQUE (SymbolId, Timeframe)
 		);`,
+		`IF OBJECT_ID('dbo.Predictions', 'U') IS NULL
+		CREATE TABLE dbo.Predictions (
+			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
+			SymbolId BIGINT NOT NULL,
+			Timeframe NVARCHAR(10) NOT NULL,
+			StrategyId NVARCHAR(60) NOT NULL,
+			Regime NVARCHAR(30) NOT NULL,
+			Direction NVARCHAR(10) NOT NULL,
+			EntryPrice FLOAT NOT NULL,
+			StopLoss FLOAT NOT NULL,
+			TakeProfit FLOAT NOT NULL,
+			ExpectedRR FLOAT NOT NULL,
+			Confidence FLOAT NOT NULL,
+			ReasonJSON NVARCHAR(MAX) NOT NULL,
+			Status NVARCHAR(20) NOT NULL CONSTRAINT DF_Predictions_Status DEFAULT 'PENDING',
+			ActualR FLOAT NULL,
+			MFE FLOAT NULL,
+			MAE FLOAT NULL,
+			CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_Predictions_CreatedAt DEFAULT SYSUTCDATETIME(),
+			ResolvedAt DATETIME2 NULL,
+			CONSTRAINT FK_Predictions_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id)
+		);`,
+		`IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Predictions_Symbol_TF_Strategy' AND object_id = OBJECT_ID('dbo.Predictions'))
+		CREATE INDEX IX_Predictions_Symbol_TF_Strategy ON dbo.Predictions (SymbolId, Timeframe, StrategyId, CreatedAt);`,
+		`IF OBJECT_ID('dbo.Trades', 'U') IS NULL
+		CREATE TABLE dbo.Trades (
+			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
+			PredictionId BIGINT NULL,
+			Mode NVARCHAR(20) NOT NULL,
+			SymbolId BIGINT NOT NULL,
+			Side NVARCHAR(10) NOT NULL,
+			Quantity FLOAT NOT NULL,
+			EntryPrice FLOAT NOT NULL,
+			ExitPrice FLOAT NULL,
+			Fees FLOAT NOT NULL,
+			Slippage FLOAT NOT NULL,
+			PnL FLOAT NOT NULL,
+			PnLR FLOAT NOT NULL,
+			OpenedAt DATETIME2 NOT NULL,
+			ClosedAt DATETIME2 NULL,
+			CONSTRAINT FK_Trades_Predictions FOREIGN KEY (PredictionId) REFERENCES dbo.Predictions(Id),
+			CONSTRAINT FK_Trades_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id)
+		);`,
+		`IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Trades') AND name = 'ExitPrice' AND is_nullable = 0)
+		ALTER TABLE dbo.Trades ALTER COLUMN ExitPrice FLOAT NULL;`,
+		`IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Trades') AND name = 'ClosedAt' AND is_nullable = 0)
+		ALTER TABLE dbo.Trades ALTER COLUMN ClosedAt DATETIME2 NULL;`,
+		`IF OBJECT_ID('dbo.StrategyStats', 'U') IS NULL
+		CREATE TABLE dbo.StrategyStats (
+			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
+			SymbolId BIGINT NOT NULL,
+			Timeframe NVARCHAR(10) NOT NULL,
+			StrategyId NVARCHAR(60) NOT NULL,
+			Regime NVARCHAR(30) NOT NULL,
+			SampleSize INT NOT NULL,
+			WinRate FLOAT NOT NULL,
+			AvgWinR FLOAT NOT NULL,
+			AvgLossR FLOAT NOT NULL,
+			ExpectancyR FLOAT NOT NULL,
+			ProfitFactor FLOAT NOT NULL,
+			MaxDrawdownR FLOAT NOT NULL,
+			IsEnabled BIT NOT NULL CONSTRAINT DF_StrategyStats_IsEnabled DEFAULT 1,
+			UpdatedAt DATETIME2 NOT NULL CONSTRAINT DF_StrategyStats_UpdatedAt DEFAULT SYSUTCDATETIME(),
+			CONSTRAINT FK_StrategyStats_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id),
+			CONSTRAINT UQ_StrategyStats_Key UNIQUE (SymbolId, Timeframe, StrategyId, Regime)
+		);`,
+		`IF OBJECT_ID('dbo.BacktestRuns', 'U') IS NULL
+		CREATE TABLE dbo.BacktestRuns (
+			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
+			SymbolId BIGINT NOT NULL,
+			Timeframe NVARCHAR(10) NOT NULL,
+			StrategyId NVARCHAR(60) NOT NULL,
+			StartDate DATETIME2 NOT NULL,
+			EndDate DATETIME2 NOT NULL,
+			TotalTrades INT NOT NULL,
+			WinRate FLOAT NOT NULL,
+			ExpectancyR FLOAT NOT NULL,
+			ProfitFactor FLOAT NOT NULL,
+			MaxDrawdownPct FLOAT NOT NULL,
+			NetPnLPct FLOAT NOT NULL,
+			CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_BacktestRuns_CreatedAt DEFAULT SYSUTCDATETIME(),
+			CONSTRAINT FK_BacktestRuns_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id)
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -116,7 +199,13 @@ func (s *Store) FindSymbolByQuery(ctx context.Context, query string) (*models.Sy
 		   OR LOWER(DisplayName) = LOWER(@q)
 		   OR LOWER(ExchangePair) = LOWER(@q)
 		   OR LOWER(ExchangePair) = LOWER(@q) + 'USDT'
-		   OR LOWER(LEFT(ExchangePair, LEN(ExchangePair)-4)) = LOWER(@q)`,
+		   OR LOWER(
+				CASE
+					WHEN LEN(ExchangePair) > 4 AND (UPPER(ExchangePair) LIKE '%USDT' OR UPPER(ExchangePair) LIKE '%USDC')
+					THEN LEFT(ExchangePair, LEN(ExchangePair) - 4)
+					ELSE NULL
+				END
+		   ) = LOWER(@q)`,
 		sql.Named("q", query),
 	)
 	var sym models.Symbol
@@ -290,4 +379,458 @@ func (s *Store) ListCachedSymbols(ctx context.Context) ([]models.SymbolSummary, 
 		out = append(out, *byID[id])
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) InsertPrediction(ctx context.Context, p models.Prediction) (models.Prediction, error) {
+	status := p.Status
+	if status == "" {
+		status = "PENDING"
+	}
+	err := s.DB.QueryRowContext(ctx, `
+		INSERT INTO dbo.Predictions (
+			SymbolId, Timeframe, StrategyId, Regime, Direction,
+			EntryPrice, StopLoss, TakeProfit, ExpectedRR, Confidence,
+			ReasonJSON, Status, ActualR, MFE, MAE, ResolvedAt
+		)
+		OUTPUT inserted.Id, inserted.CreatedAt
+		VALUES (
+			@sid, @tf, @strat, @reg, @dir,
+			@entry, @sl, @tp, @rr, @conf,
+			@reason, @status, @actualR, @mfe, @mae, @resolvedAt
+		);`,
+		sql.Named("sid", p.SymbolID),
+		sql.Named("tf", p.Timeframe),
+		sql.Named("strat", p.StrategyID),
+		sql.Named("reg", p.Regime),
+		sql.Named("dir", p.Direction),
+		sql.Named("entry", p.EntryPrice),
+		sql.Named("sl", p.StopLoss),
+		sql.Named("tp", p.TakeProfit),
+		sql.Named("rr", p.ExpectedRR),
+		sql.Named("conf", p.Confidence),
+		sql.Named("reason", p.ReasonJSON),
+		sql.Named("status", status),
+		sql.Named("actualR", p.ActualR),
+		sql.Named("mfe", p.MFE),
+		sql.Named("mae", p.MAE),
+		sql.Named("resolvedAt", p.ResolvedAt),
+	).Scan(&p.ID, &p.CreatedAt)
+	if err != nil {
+		return models.Prediction{}, err
+	}
+	p.Status = status
+	return p, nil
+}
+
+func (s *Store) ResolvePrediction(ctx context.Context, id int64, status string, actualR, mfe, mae float64, resolvedAt time.Time) error {
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE dbo.Predictions
+		SET Status = @status, ActualR = @actualR, MFE = @mfe, MAE = @mae, ResolvedAt = @resolvedAt
+		WHERE Id = @id`,
+		sql.Named("id", id),
+		sql.Named("status", status),
+		sql.Named("actualR", actualR),
+		sql.Named("mfe", mfe),
+		sql.Named("mae", mae),
+		sql.Named("resolvedAt", resolvedAt.UTC()),
+	)
+	return err
+}
+
+func (s *Store) InsertTrade(ctx context.Context, t models.Trade) (models.Trade, error) {
+	err := s.DB.QueryRowContext(ctx, `
+		INSERT INTO dbo.Trades (
+			PredictionId, Mode, SymbolId, Side, Quantity,
+			EntryPrice, ExitPrice, Fees, Slippage, PnL, PnLR, OpenedAt, ClosedAt
+		)
+		OUTPUT inserted.Id
+		VALUES (
+			@pid, @mode, @sid, @side, @qty,
+			@entry, @exit, @fees, @slip, @pnl, @pnlR, @opened, @closed
+		);`,
+		sql.Named("pid", t.PredictionID),
+		sql.Named("mode", t.Mode),
+		sql.Named("sid", t.SymbolID),
+		sql.Named("side", t.Side),
+		sql.Named("qty", t.Quantity),
+		sql.Named("entry", t.EntryPrice),
+		sql.Named("exit", t.ExitPrice),
+		sql.Named("fees", t.Fees),
+		sql.Named("slip", t.Slippage),
+		sql.Named("pnl", t.PnL),
+		sql.Named("pnlR", t.PnLR),
+		sql.Named("opened", t.OpenedAt.UTC()),
+		sql.Named("closed", t.ClosedAt.UTC()),
+	).Scan(&t.ID)
+	if err != nil {
+		return models.Trade{}, err
+	}
+	return t, nil
+}
+
+func (s *Store) UpsertStrategyStat(ctx context.Context, st models.StrategyStat) (models.StrategyStat, error) {
+	err := s.DB.QueryRowContext(ctx, `
+		MERGE dbo.StrategyStats AS target
+		USING (SELECT @sid AS SymbolId, @tf AS Timeframe, @strat AS StrategyId, @reg AS Regime) AS source
+		ON target.SymbolId = source.SymbolId
+		   AND target.Timeframe = source.Timeframe
+		   AND target.StrategyId = source.StrategyId
+		   AND target.Regime = source.Regime
+		WHEN MATCHED THEN
+			UPDATE SET
+				SampleSize = @sample,
+				WinRate = @winRate,
+				AvgWinR = @avgWinR,
+				AvgLossR = @avgLossR,
+				ExpectancyR = @expR,
+				ProfitFactor = @pf,
+				MaxDrawdownR = @maxDDR,
+				IsEnabled = @enabled,
+				UpdatedAt = SYSUTCDATETIME()
+		WHEN NOT MATCHED THEN
+			INSERT (
+				SymbolId, Timeframe, StrategyId, Regime,
+				SampleSize, WinRate, AvgWinR, AvgLossR, ExpectancyR, ProfitFactor, MaxDrawdownR, IsEnabled
+			)
+			VALUES (
+				@sid, @tf, @strat, @reg,
+				@sample, @winRate, @avgWinR, @avgLossR, @expR, @pf, @maxDDR, @enabled
+			)
+		OUTPUT inserted.Id, inserted.UpdatedAt;`,
+		sql.Named("sid", st.SymbolID),
+		sql.Named("tf", st.Timeframe),
+		sql.Named("strat", st.StrategyID),
+		sql.Named("reg", st.Regime),
+		sql.Named("sample", st.SampleSize),
+		sql.Named("winRate", st.WinRate),
+		sql.Named("avgWinR", st.AvgWinR),
+		sql.Named("avgLossR", st.AvgLossR),
+		sql.Named("expR", st.ExpectancyR),
+		sql.Named("pf", st.ProfitFactor),
+		sql.Named("maxDDR", st.MaxDrawdownR),
+		sql.Named("enabled", st.IsEnabled),
+	).Scan(&st.ID, &st.UpdatedAt)
+	if err != nil {
+		return models.StrategyStat{}, err
+	}
+	return st, nil
+}
+
+func (s *Store) InsertBacktestRun(ctx context.Context, run models.BacktestRun) (models.BacktestRun, error) {
+	err := s.DB.QueryRowContext(ctx, `
+		INSERT INTO dbo.BacktestRuns (
+			SymbolId, Timeframe, StrategyId, StartDate, EndDate,
+			TotalTrades, WinRate, ExpectancyR, ProfitFactor, MaxDrawdownPct, NetPnLPct
+		)
+		OUTPUT inserted.Id, inserted.CreatedAt
+		VALUES (
+			@sid, @tf, @strat, @startDate, @endDate,
+			@trades, @winRate, @expR, @pf, @ddPct, @netPct
+		);`,
+		sql.Named("sid", run.SymbolID),
+		sql.Named("tf", run.Timeframe),
+		sql.Named("strat", run.StrategyID),
+		sql.Named("startDate", run.StartDate.UTC()),
+		sql.Named("endDate", run.EndDate.UTC()),
+		sql.Named("trades", run.TotalTrades),
+		sql.Named("winRate", run.WinRate),
+		sql.Named("expR", run.ExpectancyR),
+		sql.Named("pf", run.ProfitFactor),
+		sql.Named("ddPct", run.MaxDrawdownPct),
+		sql.Named("netPct", run.NetPnLPct),
+	).Scan(&run.ID, &run.CreatedAt)
+	if err != nil {
+		return models.BacktestRun{}, err
+	}
+	return run, nil
+}
+
+func (s *Store) ListBacktestRuns(ctx context.Context, symbolID int64, timeframe, strategyID string, limit int) ([]models.BacktestRun, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT TOP (@lim)
+			r.Id, r.SymbolId, s.ExchangePair, r.Timeframe, r.StrategyId,
+			r.StartDate, r.EndDate, r.TotalTrades, r.WinRate, r.ExpectancyR,
+			r.ProfitFactor, r.MaxDrawdownPct, r.NetPnLPct, r.CreatedAt
+		FROM dbo.BacktestRuns r
+		INNER JOIN dbo.Symbols s ON s.Id = r.SymbolId
+		WHERE (@sid = 0 OR r.SymbolId = @sid)
+		  AND (@tf = '' OR r.Timeframe = @tf)
+		  AND (@strat = '' OR r.StrategyId = @strat)
+		ORDER BY r.CreatedAt DESC, r.Id DESC`,
+		sql.Named("lim", limit),
+		sql.Named("sid", symbolID),
+		sql.Named("tf", timeframe),
+		sql.Named("strat", strategyID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]models.BacktestRun, 0)
+	for rows.Next() {
+		var r models.BacktestRun
+		if err := rows.Scan(
+			&r.ID, &r.SymbolID, &r.ExchangePair, &r.Timeframe, &r.StrategyID,
+			&r.StartDate, &r.EndDate, &r.TotalTrades, &r.WinRate, &r.ExpectancyR,
+			&r.ProfitFactor, &r.MaxDrawdownPct, &r.NetPnLPct, &r.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListStrategyStats(ctx context.Context, symbolID int64, timeframe, strategyID string) ([]models.StrategyStat, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT st.Id, st.SymbolId, s.ExchangePair, st.Timeframe, st.StrategyId, st.Regime,
+			st.SampleSize, st.WinRate, st.AvgWinR, st.AvgLossR, st.ExpectancyR, st.ProfitFactor, st.MaxDrawdownR, st.IsEnabled, st.UpdatedAt
+		FROM dbo.StrategyStats st
+		INNER JOIN dbo.Symbols s ON s.Id = st.SymbolId
+		WHERE (@sid = 0 OR st.SymbolId = @sid)
+		  AND (@tf = '' OR st.Timeframe = @tf)
+		  AND (@strat = '' OR st.StrategyId = @strat)
+		ORDER BY st.UpdatedAt DESC, st.Id DESC`,
+		sql.Named("sid", symbolID),
+		sql.Named("tf", timeframe),
+		sql.Named("strat", strategyID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]models.StrategyStat, 0)
+	for rows.Next() {
+		var st models.StrategyStat
+		if err := rows.Scan(
+			&st.ID, &st.SymbolID, &st.ExchangePair, &st.Timeframe, &st.StrategyID, &st.Regime,
+			&st.SampleSize, &st.WinRate, &st.AvgWinR, &st.AvgLossR, &st.ExpectancyR,
+			&st.ProfitFactor, &st.MaxDrawdownR, &st.IsEnabled, &st.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetStrategyStat(ctx context.Context, symbolID int64, timeframe, strategyID, regime string) (*models.StrategyStat, error) {
+	row := s.DB.QueryRowContext(ctx, `
+		SELECT st.Id, st.SymbolId, s.ExchangePair, st.Timeframe, st.StrategyId, st.Regime,
+			st.SampleSize, st.WinRate, st.AvgWinR, st.AvgLossR, st.ExpectancyR, st.ProfitFactor, st.MaxDrawdownR, st.IsEnabled, st.UpdatedAt
+		FROM dbo.StrategyStats st
+		INNER JOIN dbo.Symbols s ON s.Id = st.SymbolId
+		WHERE st.SymbolId = @sid AND st.Timeframe = @tf AND st.StrategyId = @strat AND st.Regime = @reg`,
+		sql.Named("sid", symbolID),
+		sql.Named("tf", timeframe),
+		sql.Named("strat", strategyID),
+		sql.Named("reg", regime),
+	)
+	var st models.StrategyStat
+	if err := row.Scan(
+		&st.ID, &st.SymbolID, &st.ExchangePair, &st.Timeframe, &st.StrategyID, &st.Regime,
+		&st.SampleSize, &st.WinRate, &st.AvgWinR, &st.AvgLossR, &st.ExpectancyR,
+		&st.ProfitFactor, &st.MaxDrawdownR, &st.IsEnabled, &st.UpdatedAt,
+	); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &st, nil
+}
+
+func (s *Store) ListPendingPredictions(ctx context.Context) ([]models.Prediction, error) {
+	return s.ListPredictions(ctx, 0, "", "", "PENDING", 200)
+}
+
+func (s *Store) ListPredictions(ctx context.Context, symbolID int64, timeframe, strategyID, status string, limit int) ([]models.Prediction, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT TOP (@lim)
+			p.Id, p.SymbolId, s.ExchangePair, p.Timeframe, p.StrategyId, p.Regime, p.Direction,
+			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON,
+			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ResolvedAt
+		FROM dbo.Predictions p
+		INNER JOIN dbo.Symbols s ON s.Id = p.SymbolId
+		WHERE (@sid = 0 OR p.SymbolId = @sid)
+		  AND (@tf = '' OR p.Timeframe = @tf)
+		  AND (@strat = '' OR p.StrategyId = @strat)
+		  AND (@status = '' OR p.Status = @status)
+		ORDER BY p.CreatedAt DESC, p.Id DESC`,
+		sql.Named("lim", limit),
+		sql.Named("sid", symbolID),
+		sql.Named("tf", timeframe),
+		sql.Named("strat", strategyID),
+		sql.Named("status", status),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanPredictions(rows)
+}
+
+func (s *Store) ListResolvedPredictionsWindow(ctx context.Context, symbolID int64, timeframe, strategyID, regime string, limit int) ([]models.Prediction, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 40
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT TOP (@lim)
+			p.Id, p.SymbolId, s.ExchangePair, p.Timeframe, p.StrategyId, p.Regime, p.Direction,
+			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON,
+			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ResolvedAt
+		FROM dbo.Predictions p
+		INNER JOIN dbo.Symbols s ON s.Id = p.SymbolId
+		WHERE p.SymbolId = @sid
+		  AND p.Timeframe = @tf
+		  AND p.StrategyId = @strat
+		  AND p.Regime = @reg
+		  AND p.Status IN ('WIN', 'LOSS', 'EXPIRED')
+		ORDER BY p.ResolvedAt DESC, p.Id DESC`,
+		sql.Named("lim", limit),
+		sql.Named("sid", symbolID),
+		sql.Named("tf", timeframe),
+		sql.Named("strat", strategyID),
+		sql.Named("reg", regime),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanPredictions(rows)
+}
+
+func scanPredictions(rows *sql.Rows) ([]models.Prediction, error) {
+	out := make([]models.Prediction, 0)
+	for rows.Next() {
+		var p models.Prediction
+		var actualR, mfe, mae sql.NullFloat64
+		var resolvedAt sql.NullTime
+		if err := rows.Scan(
+			&p.ID, &p.SymbolID, &p.ExchangePair, &p.Timeframe, &p.StrategyID, &p.Regime, &p.Direction,
+			&p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.ExpectedRR, &p.Confidence, &p.ReasonJSON,
+			&p.Status, &actualR, &mfe, &mae, &p.CreatedAt, &resolvedAt,
+		); err != nil {
+			return nil, err
+		}
+		if actualR.Valid {
+			v := actualR.Float64
+			p.ActualR = &v
+		}
+		if mfe.Valid {
+			v := mfe.Float64
+			p.MFE = &v
+		}
+		if mae.Valid {
+			v := mae.Float64
+			p.MAE = &v
+		}
+		if resolvedAt.Valid {
+			t := resolvedAt.Time
+			p.ResolvedAt = &t
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) OpenPaperTrade(ctx context.Context, t models.Trade) (int64, error) {
+	var id int64
+	err := s.DB.QueryRowContext(ctx, `
+		INSERT INTO dbo.Trades (
+			PredictionId, Mode, SymbolId, Side, Quantity,
+			EntryPrice, ExitPrice, Fees, Slippage, PnL, PnLR, OpenedAt, ClosedAt
+		)
+		OUTPUT inserted.Id
+		VALUES (
+			@pid, @mode, @sid, @side, @qty,
+			@entry, NULL, @fees, @slip, 0, 0, @opened, NULL
+		);`,
+		sql.Named("pid", t.PredictionID),
+		sql.Named("mode", t.Mode),
+		sql.Named("sid", t.SymbolID),
+		sql.Named("side", t.Side),
+		sql.Named("qty", t.Quantity),
+		sql.Named("entry", t.EntryPrice),
+		sql.Named("fees", t.Fees),
+		sql.Named("slip", t.Slippage),
+		sql.Named("opened", t.OpenedAt.UTC()),
+	).Scan(&id)
+	return id, err
+}
+
+func (s *Store) ClosePaperTrade(ctx context.Context, id int64, exitPrice, fees, slippage, pnl, pnlR float64, closedAt time.Time) error {
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE dbo.Trades
+		SET ExitPrice = @exit, Fees = @fees, Slippage = @slip, PnL = @pnl, PnLR = @pnlR, ClosedAt = @closed
+		WHERE Id = @id AND ClosedAt IS NULL`,
+		sql.Named("id", id),
+		sql.Named("exit", exitPrice),
+		sql.Named("fees", fees),
+		sql.Named("slip", slippage),
+		sql.Named("pnl", pnl),
+		sql.Named("pnlR", pnlR),
+		sql.Named("closed", closedAt.UTC()),
+	)
+	return err
+}
+
+func (s *Store) ListOpenPaperTrades(ctx context.Context) ([]models.OpenPaperTrade, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT
+			t.Id, t.PredictionId,
+			s.Id, s.QueryName, s.DisplayName, s.ExchangePair, s.AssetClass, s.CreatedAt,
+			t.Side, t.Quantity, t.EntryPrice, t.Fees, t.Slippage, t.OpenedAt,
+			ISNULL(p.StopLoss, 0), ISNULL(p.TakeProfit, 0), ISNULL(p.StrategyId, ''), ISNULL(p.Timeframe, ''), ISNULL(p.Regime, '')
+		FROM dbo.Trades t
+		INNER JOIN dbo.Symbols s ON s.Id = t.SymbolId
+		LEFT JOIN dbo.Predictions p ON p.Id = t.PredictionId
+		WHERE t.Mode = 'PAPER' AND t.ClosedAt IS NULL
+		ORDER BY t.OpenedAt ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]models.OpenPaperTrade, 0)
+	for rows.Next() {
+		var item models.OpenPaperTrade
+		var pid sql.NullInt64
+		var asset string
+		if err := rows.Scan(
+			&item.ID, &pid,
+			&item.Symbol.ID, &item.Symbol.QueryName, &item.Symbol.DisplayName, &item.Symbol.ExchangePair, &asset, &item.Symbol.CreatedAt,
+			&item.Side, &item.Quantity, &item.EntryPrice, &item.Fees, &item.Slippage, &item.OpenedAt,
+			&item.StopLoss, &item.TakeProfit, &item.StrategyID, &item.Timeframe, &item.Regime,
+		); err != nil {
+			return nil, err
+		}
+		item.Symbol.AssetClass = models.AssetClass(asset)
+		if pid.Valid {
+			v := pid.Int64
+			item.PredictionID = &v
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetPaperPnLSummary(ctx context.Context, dayStartUTC time.Time) (totalClosedPnL, dailyClosedPnL float64, err error) {
+	err = s.DB.QueryRowContext(ctx, `
+		SELECT
+			ISNULL(SUM(PnL), 0),
+			ISNULL(SUM(CASE WHEN ClosedAt >= @dayStart THEN PnL ELSE 0 END), 0)
+		FROM dbo.Trades
+		WHERE Mode = 'PAPER' AND ClosedAt IS NOT NULL`,
+		sql.Named("dayStart", dayStartUTC.UTC()),
+	).Scan(&totalClosedPnL, &dailyClosedPnL)
+	return totalClosedPnL, dailyClosedPnL, err
 }

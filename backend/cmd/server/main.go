@@ -15,8 +15,10 @@ import (
 
 	"tradebot/internal/config"
 	"tradebot/internal/db"
+	"tradebot/internal/engine"
 	"tradebot/internal/handlers"
 	"tradebot/internal/market"
+	"tradebot/internal/risk"
 	"tradebot/internal/service"
 )
 
@@ -36,7 +38,12 @@ func main() {
 	}
 	log.Println("SQL Server connected and schema ready")
 
-	api := handlers.NewAPI(service.NewHistoryService(store, market.NewClient()))
+	historySvc := service.NewHistoryService(store, market.NewClient(), market.NewYahooClient())
+	paperBroker := engine.NewPaperBroker(store, 10000.0)
+	botEngine := engine.NewEngine(store, historySvc, paperBroker, risk.NewManager(risk.DefaultConfig()))
+
+	api := handlers.NewAPI(historySvc)
+	api.SetBot(botEngine)
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -57,6 +64,15 @@ func main() {
 	r.Get("/api/search", api.Search)
 	r.Get("/api/symbols", api.CachedSymbols)
 	r.Get("/api/history", api.History)
+	r.Get("/api/price-action", api.PriceAction)
+	r.Post("/api/backtest", api.RunBacktest)
+	r.Get("/api/backtest/runs", api.BacktestRuns)
+	r.Get("/api/bot/status", api.BotStatus)
+	r.Post("/api/bot/start", api.BotStart)
+	r.Post("/api/bot/stop", api.BotStop)
+	r.Post("/api/bot/kill-switch", api.BotKillSwitch)
+	r.Get("/api/bot/predictions", api.BotPredictions)
+	r.Get("/api/bot/strategy-stats", api.BotStrategyStats)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -75,6 +91,7 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
 
+	_, _ = botEngine.Stop()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)
