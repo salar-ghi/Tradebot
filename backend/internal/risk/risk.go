@@ -36,6 +36,7 @@ type OrderCheckRequest struct {
 	EntryPrice         float64
 	StopLoss           float64
 	TakeProfit         float64
+	ATR                float64 // optional ATR(14) for volatility-adjusted sizing
 	ExpectedRR         float64
 	Confidence         float64
 	Equity             float64
@@ -193,13 +194,26 @@ func (m *Manager) EvaluateOrder(req OrderCheckRequest) OrderCheckResult {
 		}
 	}
 
-	// Fixed fractional sizing bounded strictly to [0.5%, 1.0%].
+	// Fixed fractional ATR-aware sizing bounded strictly to [0.5%, 1.0%].
 	// Confidence is standardized strictly on [0..100].
 	riskFrac := m.cfg.RiskPerTradePct
 	if req.Confidence > 0 {
 		clamped := math.Min(100.0, math.Max(0.0, req.Confidence)) / 100.0
 		scaled := 0.005 + 0.005*clamped
 		riskFrac = math.Min(0.01, math.Max(0.005, (riskFrac+scaled)/2.0))
+	}
+	unitRisk := stopDist
+	if req.ATR > 0 {
+		// Enforce a volatility floor (0.5 * ATR) so tight stops never cause oversized leverage,
+		// and throttle risk fraction down inside [0.5%, 1.0%] when ATR% exceeds 2.5%.
+		if floor := 0.5 * req.ATR; floor > unitRisk {
+			unitRisk = floor
+		}
+		atrPct := (req.ATR / req.EntryPrice) * 100.0
+		if atrPct > 2.5 {
+			penalty := math.Min(0.0035, (atrPct-2.5)*0.0007)
+			riskFrac -= penalty
+		}
 	}
 	if riskFrac < 0.005 {
 		riskFrac = 0.005
@@ -208,7 +222,7 @@ func (m *Manager) EvaluateOrder(req OrderCheckRequest) OrderCheckResult {
 	}
 
 	riskDollars := req.Equity * riskFrac
-	qty := riskDollars / stopDist
+	qty := riskDollars / unitRisk
 
 	return OrderCheckResult{
 		Approved:          true,

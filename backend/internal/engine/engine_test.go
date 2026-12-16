@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"tradebot/internal/data"
+	"tradebot/internal/db"
 	"tradebot/internal/market"
 	"tradebot/internal/models"
 	"tradebot/internal/risk"
@@ -20,6 +21,7 @@ type memStore struct {
 	metas       map[string]models.DatasetMeta
 	predictions []models.Prediction
 	stats       map[string]models.StrategyStat
+	valRuns     []db.ValidationRun
 	openTrades  map[int64]models.OpenPaperTrade
 	closedPnLs  []struct {
 		pnl    float64
@@ -174,6 +176,27 @@ func (m *memStore) ListStrategyStats(_ context.Context, symbolID int64, timefram
 			continue
 		}
 		out = append(out, st)
+	}
+	return out, nil
+}
+
+func (m *memStore) ListValidationRuns(_ context.Context, symbolID int64, timeframe, strategyID string, limit int) ([]db.ValidationRun, error) {
+	out := make([]db.ValidationRun, 0)
+	for i := len(m.valRuns) - 1; i >= 0; i-- {
+		r := m.valRuns[i]
+		if symbolID != 0 && r.SymbolID != symbolID {
+			continue
+		}
+		if timeframe != "" && r.Timeframe != timeframe {
+			continue
+		}
+		if strategyID != "" && r.StrategyID != strategyID {
+			continue
+		}
+		out = append(out, r)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -630,5 +653,60 @@ func TestEngine_RunTickUsesDataServiceSnapshot(t *testing.T) {
 	}
 	if st, err := eng.Status(ctx); err != nil || st.ActiveRegimes["SOLUSDT:1h"] == "" {
 		t.Fatalf("expected active regime computed from DataSnapshot, got %+v err=%v", st.ActiveRegimes, err)
+	}
+}
+
+func TestEngine_MetaSelectorGatesExecution(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	sol := models.Symbol{ID: 1, QueryName: "solana", DisplayName: "سولانا", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	store.symbols["SOLUSDT"] = sol
+
+	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	candles := make([]models.Candle, 0, 45)
+	for i := 0; i < 30; i++ {
+		p := 100.0
+		if i%2 == 0 {
+			p = 100.1
+		}
+		candles = append(candles, models.Candle{
+			Timeframe: "1h", OpenTime: base.Add(time.Duration(i) * time.Hour),
+			Open: 100.0, High: 100.4, Low: 99.6, Close: p, Volume: 1000,
+		})
+	}
+	for i := 0; i < 15; i++ {
+		c := 101.0 + float64(i)*2.0
+		candles = append(candles, models.Candle{
+			Timeframe: "1h", OpenTime: base.Add(time.Duration(30+i) * time.Hour),
+			Open: c - 0.8, High: c + 1.0, Low: c - 1.0, Close: c, Volume: 3000,
+		})
+	}
+	store.candles["1:1h"] = candles
+	store.metas["1:1h"] = models.DatasetMeta{LastOpenTime: &candles[len(candles)-1].OpenTime}
+
+	// Donchian breakout passes Statistical Validation + matches TRENDING_UP + rolling Expectancy >= 0.15R.
+	store.valRuns = []db.ValidationRun{{
+		ID: 1, SymbolID: 1, Timeframe: "1h", StrategyID: "donchian_breakout",
+		OOSSharpe: 2.0, OOSProfitFactor: 1.8, MonteCarloP95Drawdown: 8.5, Approved: true,
+	}}
+	store.stats[statMapKey(1, "1h", "donchian_breakout", string(strategy.RegimeTrendingUp))] = models.StrategyStat{
+		SymbolID: 1, Timeframe: "1h", StrategyID: "donchian_breakout", Regime: string(strategy.RegimeTrendingUp),
+		SampleSize: 15, ExpectancyR: 0.45, IsEnabled: true,
+	}
+
+	eng := NewEngine(store, &memFeed{store: store}, NewPaperBroker(store, 10000), risk.NewManager(risk.DefaultConfig()))
+	eng.nowFn = func() time.Time { return candles[len(candles)-1].OpenTime.Add(2 * time.Hour) }
+	eng.watchedSymbols = []string{"SOLUSDT"}
+	eng.watchedTimeframes = []string{"1h"}
+	if err := eng.RunTick(ctx); err != nil {
+		t.Fatalf("RunTick: %v", err)
+	}
+
+	openPos, err := eng.broker.GetOpenPositions(ctx)
+	if err != nil {
+		t.Fatalf("GetOpenPositions: %v", err)
+	}
+	if len(openPos) != 1 || openPos[0].StrategyID != "donchian_breakout" || openPos[0].Side != "LONG" {
+		t.Fatalf("expected 1 open LONG position via trusted meta donchian_breakout, got %+v", openPos)
 	}
 }

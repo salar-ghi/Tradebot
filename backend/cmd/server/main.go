@@ -21,6 +21,7 @@ import (
 	"tradebot/internal/engine"
 	"tradebot/internal/handlers"
 	"tradebot/internal/market"
+	"tradebot/internal/meta"
 	"tradebot/internal/risk"
 	"tradebot/internal/service"
 	"tradebot/internal/validation"
@@ -69,6 +70,7 @@ func main() {
 	api.SetStreamHub(streamHub)
 	api.SetDataService(dataSvc)
 	api.SetValidator(validatorSvc)
+	api.SetMetaSelector(meta.NewSelector(store))
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -103,6 +105,7 @@ func main() {
 		r.Get("/api/analyze", api.Analyze)
 		r.Post("/api/validate", api.Validate)
 		r.Get("/api/validation/runs", api.ValidationRuns)
+		r.Get("/api/meta/decision", api.MetaDecision)
 		r.Post("/api/backtest", api.RunBacktest)
 		r.Get("/api/backtest/runs", api.BacktestRuns)
 		r.Get("/api/bot/status", api.BotStatus)

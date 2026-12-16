@@ -12,6 +12,7 @@ import (
 	"tradebot/internal/data"
 	"tradebot/internal/engine"
 	"tradebot/internal/market"
+	"tradebot/internal/meta"
 	"tradebot/internal/models"
 	"tradebot/internal/priceaction"
 	"tradebot/internal/service"
@@ -24,6 +25,7 @@ type API struct {
 	stream    *market.StreamHub
 	data      data.DataService
 	validator *validation.Service
+	meta      *meta.Selector
 }
 
 type ErrorResponse struct {
@@ -68,6 +70,10 @@ func (a *API) SetDataService(ds data.DataService) {
 
 func (a *API) SetValidator(v *validation.Service) {
 	a.validator = v
+}
+
+func (a *API) SetMetaSelector(m *meta.Selector) {
+	a.meta = m
 }
 
 // Health godoc

@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"tradebot/internal/data"
+	"tradebot/internal/db"
 	"tradebot/internal/market"
+	"tradebot/internal/meta"
 	"tradebot/internal/models"
 	"tradebot/internal/priceaction"
 	"tradebot/internal/risk"
@@ -47,6 +49,7 @@ type EngineStore interface {
 	GetStrategyStat(ctx context.Context, symbolID int64, timeframe, strategyID, regime string) (*models.StrategyStat, error)
 	UpsertStrategyStat(ctx context.Context, st models.StrategyStat) (models.StrategyStat, error)
 	ListStrategyStats(ctx context.Context, symbolID int64, timeframe, strategyID string) ([]models.StrategyStat, error)
+	ListValidationRuns(ctx context.Context, symbolID int64, timeframe, strategyID string, limit int) ([]db.ValidationRun, error)
 }
 
 type HistoryFetcher interface {
@@ -126,6 +129,7 @@ type Engine struct {
 	streamHub *market.StreamHub
 	funding   FundingProvider
 	dataSvc   data.DataService
+	metaSel   *meta.Selector
 	nowFn     func() time.Time
 
 	mu                 sync.Mutex
@@ -164,6 +168,7 @@ func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, risk
 		broker:            broker,
 		riskMgr:           riskMgr,
 		funding:           market.NewFundingClient(),
+		metaSel:           meta.NewSelector(store),
 		nowFn:             func() time.Time { return time.Now().UTC() },
 		watchedSymbols:    append([]string(nil), DefaultWatchSymbols...),
 		watchedTimeframes: append([]string(nil), DefaultWatchTimeframes...),
@@ -685,13 +690,9 @@ func (e *Engine) evaluateSnapshot(
 	regRes := strategy.ClassifyRegime(window)
 	pa := priceaction.AnalyzeDefault(window, tf)
 
-	var htfCtx *strategy.HTFContext
+	closedHTF := snap.HTFCandles
 	if htfTF, ok := strategy.HigherTimeframeFor(tf); ok && len(snap.HTFCandles) > 0 {
-		closedHTF := strategy.CompletedHTFCandles(snap.HTFCandles, strategy.TimeframeDuration(htfTF), signalBar.OpenTime.UTC().Add(dur), 250)
-		if len(closedHTF) >= 10 {
-			evaluated := strategy.EvaluateHTF(closedHTF, htfTF)
-			htfCtx = &evaluated
-		}
+		closedHTF = strategy.CompletedHTFCandles(snap.HTFCandles, strategy.TimeframeDuration(htfTF), signalBar.OpenTime.UTC().Add(dur), 250)
 	}
 
 	fundingPtr := snap.FundingRate
@@ -711,127 +712,172 @@ func (e *Engine) evaluateSnapshot(
 	e.mu.Lock()
 	e.activeRegimes[key] = string(regRes.Regime)
 	e.lastEvaluatedBar[key] = signalBar.OpenTime
+	metaSel := e.metaSel
 	e.mu.Unlock()
 
-	for _, st := range strategy.AllStrategies() {
-		if !strategy.RegimeAllowed(st, regRes.Regime) {
-			continue
-		}
-		sig := st.Evaluate(window, pa, regRes.Regime)
-		if sig == nil {
-			continue
-		}
+	if metaSel == nil {
+		metaSel = meta.NewSelector(e.store)
+	}
 
-		// Prevent duplicate prediction for the exact same candle & strategy across restarts.
-		if recent, err := e.store.ListPredictions(ctx, sym.ID, tf, st.ID(), "", 1); err == nil && len(recent) > 0 {
-			if parseSignalTime(recent[0]).Equal(sig.SignalTime.UTC()) {
+	evalSnap := *snap
+	evalSnap.Candles = window
+	evalSnap.HTFCandles = closedHTF
+	evalSnap.FundingRate = fundingPtr
+	metaDec, err := metaSel.Evaluate(ctx, &evalSnap, &pa, regRes)
+	if err != nil {
+		return err
+	}
+
+	// Execute weighted Meta-Strategy consensus when LONG or SHORT passes statistical + regime + rolling expectancy gates.
+	if metaDec.Decision == meta.DecisionLong || metaDec.Decision == meta.DecisionShort {
+		winnerID := metaDec.WinningStrategyID
+		dup := false
+		if recent, err := e.store.ListPredictions(ctx, sym.ID, tf, winnerID, "", 1); err == nil && len(recent) > 0 {
+			if parseSignalTime(recent[0]).Equal(signalBar.OpenTime.UTC()) {
+				dup = true
+			}
+		}
+		if !dup {
+			dir := strategy.TradeDirection(metaDec.Decision)
+			blockedBy := ""
+			if allowed, reason := filter.AllowSignal(ctx, sym, dir, now); !allowed {
+				blockedBy = "fundamental: " + reason
+			}
+
+			var qty float64
+			if blockedBy == "" {
+				bal, err := e.broker.GetBalance(ctx)
+				if err != nil {
+					return err
+				}
+				openPos, err := e.broker.GetOpenPositions(ctx)
+				if err != nil {
+					return err
+				}
+				riskPositions := make([]risk.OpenPosition, 0, len(openPos))
+				for _, p := range openPos {
+					riskPositions = append(riskPositions, risk.OpenPosition{Symbol: p.Symbol, Side: p.Side})
+				}
+				rCheck := e.riskMgr.EvaluateOrder(risk.OrderCheckRequest{
+					Symbol:             sym,
+					Direction:          string(dir),
+					EntryPrice:         metaDec.Entry,
+					StopLoss:           metaDec.StopLoss,
+					TakeProfit:         metaDec.TakeProfit,
+					ATR:                regRes.ATR,
+					ExpectedRR:         metaDec.ExpectedRR,
+					Confidence:         metaDec.Confidence,
+					Equity:             bal.Equity,
+					DailyClosedPnL:     bal.DailyClosedPnL,
+					DailyUnrealizedPnL: bal.UnrealizedPnL,
+					OpenPositions:      riskPositions,
+					Now:                now,
+				})
+				if !rCheck.Approved {
+					blockedBy = "risk: " + rCheck.Reason
+				} else {
+					qty = rCheck.Quantity
+				}
+			}
+
+			reasonBytes, _ := json.Marshal(reasonPayload{
+				Reasons:            []string{metaDec.ReasonFA},
+				SignalTime:         signalBar.OpenTime.UTC(),
+				BlockedBy:          blockedBy,
+				FundingRate:        snap.FundingRate,
+				OpenInterest:       snap.OpenInterest,
+				OrderBookImbalance: snap.OrderBookImbalance,
+				SpreadBps:          snap.SpreadBps,
+			})
+			expAt := signalBar.OpenTime.UTC().Add(time.Duration(MaxPendingSetupCandles) * dur)
+			pred, err := e.store.InsertPrediction(ctx, models.Prediction{
+				SymbolID:   sym.ID,
+				Timeframe:  tf,
+				StrategyID: winnerID,
+				Regime:     string(regRes.Regime),
+				Direction:  string(dir),
+				EntryPrice: metaDec.Entry,
+				StopLoss:   metaDec.StopLoss,
+				TakeProfit: metaDec.TakeProfit,
+				ExpectedRR: metaDec.ExpectedRR,
+				Confidence: metaDec.Confidence,
+				ReasonJSON: string(reasonBytes),
+				Status:     "PENDING",
+				ExpiresAt:  &expAt,
+			})
+			if err != nil {
+				return err
+			}
+			pred.ExchangePair = sym.ExchangePair
+			e.mu.Lock()
+			e.pendingDirty = true
+			e.mu.Unlock()
+			e.broadcastPrediction(PredictionUpdateEvent{Event: "CREATED", Prediction: pred})
+
+			if blockedBy == "" {
+				pid := pred.ID
+				_, err := e.broker.PlaceOrder(ctx, OrderRequest{
+					PredictionID: &pid,
+					Symbol:       sym,
+					Side:         string(dir),
+					Quantity:     qty,
+					EntryPrice:   metaDec.Entry,
+					StopLoss:     metaDec.StopLoss,
+					TakeProfit:   metaDec.TakeProfit,
+					OpenedAt:     now,
+				})
+				if err != nil {
+					return err
+				}
+				e.logDecision(DecisionLog{
+					Time:       now,
+					Symbol:     sym.ExchangePair,
+					Timeframe:  tf,
+					StrategyID: winnerID,
+					Action:     "OPENED",
+					Reason:     fmt.Sprintf("meta(%s) %s %s entry=%.4f sl=%.4f tp=%.4f rr=%.2f", winnerID, dir, regRes.Regime, metaDec.Entry, metaDec.StopLoss, metaDec.TakeProfit, metaDec.ExpectedRR),
+				})
+			} else {
+				e.logDecision(DecisionLog{
+					Time:       now,
+					Symbol:     sym.ExchangePair,
+					Timeframe:  tf,
+					StrategyID: winnerID,
+					Action:     "SKIPPED",
+					Reason:     blockedBy,
+				})
+			}
+		}
+	}
+
+	// Shadow-journal disabled strategy directional signals (without opening broker orders)
+	// so rolling StrategyStats continue calibrating per (Symbol, Timeframe, Strategy, Regime).
+	for _, sd := range metaDec.Strategies {
+		if sd.Status != meta.StatusDisabled || sd.Vote == strategy.SignalNeutral || sd.ExpectedRR < 2.0 {
+			continue
+		}
+		if recent, err := e.store.ListPredictions(ctx, sym.ID, tf, sd.StrategyID, "", 1); err == nil && len(recent) > 0 {
+			if parseSignalTime(recent[0]).Equal(signalBar.OpenTime.UTC()) {
 				continue
 			}
 		}
-
-		blockedBy := ""
-
-		// 1. MTF confluence, Funding Rate, OrderBook Imbalance & Structured 0-100 Confidence Gate (>= 65).
-		evalCtx := strategy.EvalContext{
-			Symbol:             sym,
-			Timeframe:          tf,
-			HTF:                htfCtx,
-			FundingRate:        fundingPtr,
-			HasFundingRate:     hasFunding,
-			OrderBookImbalance: snap.OrderBookImbalance,
-			SpreadBps:          snap.SpreadBps,
-			OpenInterest:       snap.OpenInterest,
-		}
-		if accepted, scoreReason := strategy.ScoreAndValidate(sig, st, window, pa, regRes, evalCtx); !accepted {
-			blockedBy = scoreReason
-		}
-
-		// 2. Macro Fundamental Filter Check.
-		if blockedBy == "" {
-			if allowed, reason := filter.AllowSignal(ctx, sym, sig.Direction, now); !allowed {
-				blockedBy = "fundamental: " + reason
-			}
-		}
-
-		// 2. Experience / Self-Correction Auto-Disable Gate.
-		if blockedBy == "" {
-			stat, err := e.store.GetStrategyStat(ctx, sym.ID, tf, st.ID(), string(sig.Regime))
-			if err != nil {
-				return err
-			}
-			if stat != nil && stat.SampleSize >= AutoDisableMinSamples && stat.ExpectancyR < AutoDisableMinExpectancy {
-				if stat.IsEnabled {
-					stat.IsEnabled = false
-					_, _ = e.store.UpsertStrategyStat(ctx, *stat)
-				}
-				blockedBy = fmt.Sprintf("auto-disabled: rolling sample=%d >= %d and expectancyR=%.3f < %.2f",
-					stat.SampleSize, AutoDisableMinSamples, stat.ExpectancyR, AutoDisableMinExpectancy)
-			} else if stat != nil && !stat.IsEnabled && stat.SampleSize >= AutoDisableMinSamples {
-				blockedBy = fmt.Sprintf("auto-disabled: expectancyR=%.3f < %.2f", stat.ExpectancyR, AutoDisableMinExpectancy)
-			}
-		}
-
-		// 3. Risk Manager Gate.
-		var qty float64
-		if blockedBy == "" {
-			bal, err := e.broker.GetBalance(ctx)
-			if err != nil {
-				return err
-			}
-			openPos, err := e.broker.GetOpenPositions(ctx)
-			if err != nil {
-				return err
-			}
-			riskPositions := make([]risk.OpenPosition, 0, len(openPos))
-			for _, p := range openPos {
-				riskPositions = append(riskPositions, risk.OpenPosition{Symbol: p.Symbol, Side: p.Side})
-			}
-			rCheck := e.riskMgr.EvaluateOrder(risk.OrderCheckRequest{
-				Symbol:             sym,
-				Direction:          string(sig.Direction),
-				EntryPrice:         sig.EntryPrice,
-				StopLoss:           sig.StopLoss,
-				TakeProfit:         sig.TakeProfit,
-				ExpectedRR:         sig.ExpectedRR,
-				Confidence:         sig.Confidence,
-				Equity:             bal.Equity,
-				DailyClosedPnL:     bal.DailyClosedPnL,
-				DailyUnrealizedPnL: bal.UnrealizedPnL,
-				OpenPositions:      riskPositions,
-				Now:                now,
-			})
-			if !rCheck.Approved {
-				blockedBy = "risk: " + rCheck.Reason
-			} else {
-				qty = rCheck.Quantity
-			}
-		}
-
 		reasonBytes, _ := json.Marshal(reasonPayload{
-			Reasons:             sig.Reasons,
-			SignalTime:          sig.SignalTime.UTC(),
-			BlockedBy:           blockedBy,
-			HTFBias:             sig.HTFBias,
-			VolumeZScore:        sig.VolumeZScore,
-			FundingRate:         sig.FundingRate,
-			OpenInterest:        snap.OpenInterest,
-			OrderBookImbalance:  snap.OrderBookImbalance,
-			SpreadBps:           snap.SpreadBps,
-			ConfidenceBreakdown: sig.ConfidenceBreakdown,
+			Reasons:    []string{sd.StrategyReasonFA},
+			SignalTime: signalBar.OpenTime.UTC(),
+			BlockedBy:  "meta: " + sd.ReasonFA,
 		})
-
-		expAt := sig.SignalTime.UTC().Add(time.Duration(MaxPendingSetupCandles) * dur)
+		expAt := signalBar.OpenTime.UTC().Add(time.Duration(MaxPendingSetupCandles) * dur)
 		pred, err := e.store.InsertPrediction(ctx, models.Prediction{
 			SymbolID:   sym.ID,
 			Timeframe:  tf,
-			StrategyID: st.ID(),
-			Regime:     string(sig.Regime),
-			Direction:  string(sig.Direction),
-			EntryPrice: sig.EntryPrice,
-			StopLoss:   sig.StopLoss,
-			TakeProfit: sig.TakeProfit,
-			ExpectedRR: sig.ExpectedRR,
-			Confidence: sig.Confidence,
+			StrategyID: sd.StrategyID,
+			Regime:     string(regRes.Regime),
+			Direction:  string(sd.Vote),
+			EntryPrice: sd.Entry,
+			StopLoss:   sd.StopLoss,
+			TakeProfit: sd.TakeProfit,
+			ExpectedRR: sd.ExpectedRR,
+			Confidence: sd.RawConfidence,
 			ReasonJSON: string(reasonBytes),
 			Status:     "PENDING",
 			ExpiresAt:  &expAt,
@@ -839,46 +885,11 @@ func (e *Engine) evaluateSnapshot(
 		if err != nil {
 			return err
 		}
-
 		pred.ExchangePair = sym.ExchangePair
 		e.mu.Lock()
 		e.pendingDirty = true
 		e.mu.Unlock()
 		e.broadcastPrediction(PredictionUpdateEvent{Event: "CREATED", Prediction: pred})
-
-		if blockedBy == "" {
-			pid := pred.ID
-			_, err := e.broker.PlaceOrder(ctx, OrderRequest{
-				PredictionID: &pid,
-				Symbol:       sym,
-				Side:         string(sig.Direction),
-				Quantity:     qty,
-				EntryPrice:   sig.EntryPrice,
-				StopLoss:     sig.StopLoss,
-				TakeProfit:   sig.TakeProfit,
-				OpenedAt:     now,
-			})
-			if err != nil {
-				return err
-			}
-			e.logDecision(DecisionLog{
-				Time:       now,
-				Symbol:     sym.ExchangePair,
-				Timeframe:  tf,
-				StrategyID: st.ID(),
-				Action:     "OPENED",
-				Reason:     fmt.Sprintf("%s %s entry=%.4f sl=%.4f tp=%.4f rr=%.2f", sig.Direction, sig.Regime, sig.EntryPrice, sig.StopLoss, sig.TakeProfit, sig.ExpectedRR),
-			})
-		} else {
-			e.logDecision(DecisionLog{
-				Time:       now,
-				Symbol:     sym.ExchangePair,
-				Timeframe:  tf,
-				StrategyID: st.ID(),
-				Action:     "SKIPPED",
-				Reason:     blockedBy,
-			})
-		}
 	}
 
 	return nil

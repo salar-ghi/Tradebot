@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"tradebot/internal/db"
 	"tradebot/internal/engine"
 	"tradebot/internal/market"
 	"tradebot/internal/models"
@@ -118,6 +119,9 @@ func (s *stubStore) ListResolvedPredictionsWindow(_ context.Context, _ int64, _,
 }
 func (s *stubStore) GetStrategyStat(_ context.Context, _ int64, _, _, _ string) (*models.StrategyStat, error) {
 	return nil, nil
+}
+func (s *stubStore) ListValidationRuns(_ context.Context, _ int64, _, _ string, _ int) ([]db.ValidationRun, error) {
+	return []db.ValidationRun{}, nil
 }
 
 type stubBinance struct {

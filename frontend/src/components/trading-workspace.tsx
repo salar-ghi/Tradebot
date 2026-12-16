@@ -1,13 +1,14 @@
 "use client";
 
 import { useState } from "react";
-import { Bot, CandlestickChart } from "lucide-react";
+import { Bot, CandlestickChart, FlaskConical } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { BotDashboard } from "@/components/bot-dashboard";
 import { MarketTerminal } from "@/components/market-terminal";
+import { TokenStrategyLab } from "@/components/token-strategy-lab";
 
-type Tab = "chart" | "bot";
+type Tab = "chart" | "lab" | "bot";
 
 export function TradingWorkspace() {
   const [tab, setTab] = useState<Tab>("chart");
@@ -18,16 +19,22 @@ export function TradingWorkspace() {
         <div className="flex flex-col gap-1.5">
           <p className="text-sm font-semibold text-emerald-700">تریدبات</p>
           <h1 className="font-display text-3xl font-semibold tracking-tight text-slate-900 sm:text-4xl">
-            {tab === "chart" ? "ترمینال تاریخچه بازار" : "داشبورد ربات معامله‌گر"}
+            {tab === "chart"
+              ? "ترمینال تاریخچه بازار"
+              : tab === "lab"
+                ? "آزمایشگاه استراتژی توکن"
+                : "داشبورد ربات معامله‌گر"}
           </h1>
           <p className="max-w-2xl text-sm text-slate-600 sm:text-base">
             {tab === "chart"
               ? "دریافت یک‌باره تاریخچه کندل‌های رمزارز، طلا و فارکس در SQL Server و تحلیل پرایس اکشن."
-              : "مدیریت معامله آزمایشی خودکار (Paper)، کنترل ریسک، توقف اضطراری و ژورنال خودارزیابی استراتژی‌ها."}
+              : tab === "lab"
+                ? "ارزیابی ۱۰ استراتژی مجزا در ۴ دسته، اجماع هوشمند متا-استراتژی و آزمون آماری Walk-Forward و مونت‌کارلو."
+                : "مدیریت معامله آزمایشی خودکار (Paper)، کنترل ریسک، توقف اضطراری و ژورنال خودارزیابی استراتژی‌ها."}
           </p>
         </div>
 
-        <nav className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white/80 p-1 shadow-sm">
+        <nav className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white/80 p-1 shadow-sm">
           <Button
             type="button"
             size="sm"
@@ -37,6 +44,16 @@ export function TradingWorkspace() {
           >
             <CandlestickChart className="h-4 w-4" />
             ترمینال نمودار
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={tab === "lab" ? "default" : "ghost"}
+            onClick={() => setTab("lab")}
+            className="gap-1.5"
+          >
+            <FlaskConical className="h-4 w-4" />
+            آزمایشگاه استراتژی توکن
           </Button>
           <Button
             type="button"
@@ -51,7 +68,13 @@ export function TradingWorkspace() {
         </nav>
       </header>
 
-      {tab === "chart" ? <MarketTerminal embedded /> : <BotDashboard />}
+      {tab === "chart" ? (
+        <MarketTerminal embedded />
+      ) : tab === "lab" ? (
+        <TokenStrategyLab />
+      ) : (
+        <BotDashboard />
+      )}
     </div>
   );
 }

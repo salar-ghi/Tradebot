@@ -312,6 +312,133 @@ definitions:
       volume:
         type: number
     type: object
+  meta.ConsensusDecision:
+    properties:
+      categories:
+        additionalProperties:
+          items:
+            $ref: '#/definitions/strategy.StrategyVote'
+          type: array
+        type: object
+      confidence:
+        description: 0..100
+        type: number
+      decision:
+        $ref: '#/definitions/meta.DecisionSignal'
+      disabledCount:
+        type: integer
+      disabledStrategies:
+        items:
+          type: string
+        type: array
+      entry:
+        type: number
+      evaluatedAt:
+        type: string
+      expectedRR:
+        type: number
+      longWeight:
+        type: number
+      priceActionBias:
+        $ref: '#/definitions/priceaction.Direction'
+      reasonFa:
+        type: string
+      regime:
+        $ref: '#/definitions/strategy.RegimeResult'
+      regimeGroup:
+        type: string
+      shortWeight:
+        type: number
+      stopLoss:
+        type: number
+      strategies:
+        items:
+          $ref: '#/definitions/meta.StrategyDecision'
+        type: array
+      symbol:
+        $ref: '#/definitions/models.Symbol'
+      takeProfit:
+        type: number
+      timeframe:
+        type: string
+      trustedCount:
+        type: integer
+      trustedStrategies:
+        items:
+          type: string
+        type: array
+      votes:
+        items:
+          $ref: '#/definitions/strategy.StrategyVote'
+        type: array
+      winningStrategyId:
+        type: string
+    type: object
+  meta.DecisionSignal:
+    enum:
+    - LONG
+    - SHORT
+    - NO_TRADE
+    type: string
+    x-enum-varnames:
+    - DecisionLong
+    - DecisionShort
+    - DecisionNoTrade
+  meta.StrategyDecision:
+    properties:
+      category:
+        $ref: '#/definitions/strategy.StrategyCategory'
+      descriptionFa:
+        type: string
+      entry:
+        type: number
+      expectedRR:
+        type: number
+      monteCarloP95Drawdown:
+        type: number
+      name:
+        type: string
+      nameFa:
+        type: string
+      oosProfitFactor:
+        type: number
+      oosSharpe:
+        type: number
+      rawConfidence:
+        type: number
+      reasonFa:
+        type: string
+      regimeMatched:
+        type: boolean
+      rollingExpectancyR:
+        type: number
+      rollingSampleSize:
+        type: integer
+      statisticallyApproved:
+        type: boolean
+      status:
+        $ref: '#/definitions/meta.StrategyTrustStatus'
+      stopLoss:
+        type: number
+      strategyId:
+        type: string
+      strategyReasonFa:
+        type: string
+      takeProfit:
+        type: number
+      vote:
+        $ref: '#/definitions/strategy.VoteSignal'
+      weight:
+        type: number
+    type: object
+  meta.StrategyTrustStatus:
+    enum:
+    - TRUSTED
+    - DISABLED
+    type: string
+    x-enum-varnames:
+    - StatusTrusted
+    - StatusDisabled
   models.AssetClass:
     enum:
     - crypto
@@ -1568,6 +1695,47 @@ paths:
       summary: Get or download candle history
       tags:
       - Market
+  /api/meta/decision:
+    get:
+      description: Combines current Market Regime, latest Statistical Validation (dbo.ValidationRuns),
+        and rolling StrategyStats expectancy (>= 0.15R) in the active regime to compute
+        weighted LONG/SHORT/NO_TRADE consensus across all 10 pluggable strategies.
+      parameters:
+      - description: Symbol query or exchange pair (e.g. SOLUSDT, GC=F, EURUSD=X)
+        in: query
+        name: symbol
+        required: true
+        type: string
+      - description: 'Candle interval (default: 1d)'
+        in: query
+        name: timeframe
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/meta.ConsensusDecision'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "502":
+          description: Bad Gateway
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Evaluate Meta-Strategy edge consensus decision
+      tags:
+      - Meta
   /api/metrics:
     get:
       description: Returns CoinGecko market cap, ATH/ATL, and circulating supply (cached

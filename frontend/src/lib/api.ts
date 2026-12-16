@@ -207,7 +207,7 @@ export type PredictionAuditDetails = {
 
 export function normalizeConfidencePct(raw: number): number {
   if (!Number.isFinite(raw) || raw <= 0) return 0;
-  return Math.round(raw <= 1 ? raw * 100 : raw);
+  return Math.min(100, Math.max(0, Math.round(raw)));
 }
 
 export function parsePredictionAudit(reasonJson: string): PredictionAuditDetails {
@@ -416,4 +416,267 @@ export function fetchMetrics(symbol: string) {
 
 export function fetchBotStrategyStats() {
   return getJSON<{ stats: StrategyStatItem[] }>("/api/bot/strategy-stats");
+}
+
+export type MarketRegime = "TRENDING_UP" | "TRENDING_DOWN" | "RANGING" | "HIGH_VOLATILITY";
+
+export type StrategyCategory = "technical" | "fundamental" | "quantitative" | "onchain";
+
+export type VoteSignal = "LONG" | "SHORT" | "NEUTRAL";
+
+export type DecisionSignal = "LONG" | "SHORT" | "NO_TRADE";
+
+export type StrategyTrustStatus = "TRUSTED" | "DISABLED";
+
+export type RegimeResult = {
+  regime: MarketRegime;
+  adx: number;
+  plusDi: number;
+  minusDi: number;
+  ema50: number;
+  ema200: number;
+  ema50Slope: number;
+  atr: number;
+  atrPercentile: number;
+};
+
+export type StrategyVote = {
+  strategyId: string;
+  name: string;
+  nameFa: string;
+  category: StrategyCategory;
+  descriptionFa: string;
+  allowedRegimes: MarketRegime[];
+  regimeAllowed: boolean;
+  signal: VoteSignal;
+  confidence: number;
+  entry: number;
+  stopLoss: number;
+  takeProfit: number;
+  expectedRR: number;
+  reasonFa: string;
+};
+
+export type VoteConsensus = {
+  signal: VoteSignal;
+  longVotes: number;
+  shortVotes: number;
+  neutralVotes: number;
+  totalVotes: number;
+  averageConfidence: number;
+  summaryFa: string;
+};
+
+export type SnapshotSummary = {
+  capturedAt: string;
+  candleCount: number;
+  latestOpenTime?: string;
+  latestClose?: number;
+  htfTimeframe?: string;
+  htfCandleCount: number;
+  orderBookImbalance?: number;
+  spreadBps?: number;
+  fundingRate?: number;
+  openInterest?: number;
+  macroEventsCount: number;
+  metrics?: {
+    marketCap?: number;
+    ath?: number;
+    athChangePercentage?: number;
+    atl?: number;
+  };
+  sourceErrors?: Record<string, string>;
+};
+
+export type AnalyzeResponse = {
+  symbol: SymbolInfo;
+  timeframe: string;
+  regime: RegimeResult;
+  priceActionBias: PriceActionDirection;
+  snapshot: SnapshotSummary;
+  consensus: VoteConsensus;
+  votes: StrategyVote[];
+  categories: Record<StrategyCategory, StrategyVote[]>;
+};
+
+export function fetchAnalyze(symbol: string, timeframe = "1h") {
+  const params = new URLSearchParams({ symbol, timeframe });
+  return getJSON<AnalyzeResponse>(`/api/analyze?${params.toString()}`);
+}
+
+export type WindowMetrics = {
+  sampleSize: number;
+  winCount: number;
+  lossCount: number;
+  winRate: number;
+  avgWinR: number;
+  avgLossR: number;
+  expectancyR: number;
+  profitFactor: number;
+  sharpeRatio: number;
+  maxDrawdownPct: number;
+  maxDrawdownR: number;
+  netReturnPct: number;
+};
+
+export type MonteCarloSummary = {
+  iterations: number;
+  p95MaxDrawdownPct: number;
+  p50MaxDrawdownPct: number;
+  p5NetReturnPct: number;
+  p50NetReturnPct: number;
+  profitableRunPct: number;
+};
+
+export type ApprovalGateResult = {
+  minSharpe: number;
+  minProfitFactor: number;
+  minSampleSize: number;
+  maxMonteCarloP95Dd: number;
+  passedSharpe: boolean;
+  passedProfitFactor: boolean;
+  passedSampleSize: boolean;
+  passedMonteCarloDd: boolean;
+};
+
+export type ExplainFA = {
+  summary: string;
+  sharpe: string;
+  profitFactor: string;
+  expectancy: string;
+  monteCarlo: string;
+  verdict: string;
+};
+
+export type ValidationResult = {
+  runId?: number;
+  symbol: SymbolInfo;
+  timeframe: string;
+  strategyId: string;
+  strategyName: string;
+  strategyNameFa: string;
+  category: string;
+  candleCount: number;
+  foldsCount: number;
+  inSample: WindowMetrics;
+  outOfSample: WindowMetrics;
+  monteCarlo: MonteCarloSummary;
+  gate: ApprovalGateResult;
+  approved: boolean;
+  rejectionReasonFa: string;
+  explainFa: ExplainFA;
+  createdAt: string;
+};
+
+export type ValidateRequest = {
+  symbol: string;
+  timeframe?: string;
+  strategyId?: string;
+  folds?: number;
+};
+
+export type ValidateResponse = {
+  symbol: SymbolInfo;
+  timeframe: string;
+  candleCount: number;
+  approvedCount: number;
+  results: ValidationResult[];
+};
+
+export type ValidationRunView = {
+  id: number;
+  symbolId: number;
+  exchangePair?: string;
+  timeframe: string;
+  strategyId: string;
+  folds: number;
+  oosSampleSize: number;
+  oosSharpe: number;
+  oosProfitFactor: number;
+  oosExpectancyR: number;
+  oosWinRate: number;
+  oosNetReturnPct: number;
+  oosMaxDrawdownPct: number;
+  monteCarloRuns: number;
+  monteCarloP95Drawdown: number;
+  monteCarloP5Return: number;
+  approved: boolean;
+  rejectionReasonFa: string;
+  createdAt: string;
+  result?: ValidationResult;
+};
+
+export function runValidation(req: ValidateRequest) {
+  return postJSON<ValidateResponse>("/api/validate", req);
+}
+
+export function fetchValidationRuns(params?: {
+  symbol?: string;
+  timeframe?: string;
+  strategyId?: string;
+  limit?: number;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.symbol) qs.set("symbol", params.symbol);
+  if (params?.timeframe) qs.set("timeframe", params.timeframe);
+  if (params?.strategyId) qs.set("strategyId", params.strategyId);
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString();
+  return getJSON<{ runs: ValidationRunView[] }>(`/api/validation/runs${suffix ? `?${suffix}` : ""}`);
+}
+
+export type StrategyDecision = {
+  strategyId: string;
+  name: string;
+  nameFa: string;
+  category: StrategyCategory;
+  descriptionFa: string;
+  status: StrategyTrustStatus;
+  vote: VoteSignal;
+  rawConfidence: number;
+  weight: number;
+  regimeMatched: boolean;
+  statisticallyApproved: boolean;
+  oosSharpe: number;
+  oosProfitFactor: number;
+  monteCarloP95Drawdown: number;
+  rollingSampleSize: number;
+  rollingExpectancyR: number;
+  entry?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  expectedRR?: number;
+  strategyReasonFa: string;
+  reasonFa: string;
+};
+
+export type ConsensusDecision = {
+  symbol: SymbolInfo;
+  timeframe: string;
+  regime: RegimeResult;
+  regimeGroup: string;
+  priceActionBias: PriceActionDirection;
+  decision: DecisionSignal;
+  confidence: number;
+  entry?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  expectedRR?: number;
+  longWeight: number;
+  shortWeight: number;
+  trustedCount: number;
+  disabledCount: number;
+  trustedStrategies: string[];
+  disabledStrategies: string[];
+  winningStrategyId?: string;
+  reasonFa: string;
+  strategies: StrategyDecision[];
+  votes: StrategyVote[];
+  categories: Record<StrategyCategory, StrategyVote[]>;
+  evaluatedAt: string;
+};
+
+export function fetchMetaDecision(symbol: string, timeframe = "1h") {
+  const params = new URLSearchParams({ symbol, timeframe });
+  return getJSON<ConsensusDecision>(`/api/meta/decision?${params.toString()}`);
 }

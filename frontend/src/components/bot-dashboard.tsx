@@ -6,6 +6,7 @@ import { AlertOctagon, Bot, Loader2, Play, RefreshCw, Square } from "lucide-reac
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { Input } from "@/components/ui/input";
 import {
   Table,
@@ -29,6 +30,16 @@ import {
 } from "@/lib/api";
 
 const STRATEGY_LABELS: Record<string, string> = {
+  ema_cross: "تقاطع میانگین‌های متحرک (EMA 20/50/200)",
+  rsi_mean_reversion: "بازگشت به میانگین RSI و حمایت/مقاومت",
+  donchian_breakout: "شکست کانال دونچین (۲۰ کندلی)",
+  bollinger_squeeze: "فشردگی بولینگر و رهاسازی نوسان",
+  vwap_reversion: "بازگشت به میانگین وزنی حجم (VWAP)",
+  macro_news_filter: "فیلتر اخبار اقتصادی و رویدادهای کلان",
+  macro_trend_bias: "سوگیری کلان (DXY / طلا / بیت‌کوین)",
+  volatility_regime_break: "شکست رژیم نوسان (ATR + ADX)",
+  market_structure_ob_fvg: "ساختار بازار و اردر بلاک / FVG",
+  funding_oi_sentiment: "احساسات مشتقات (فاندینگ، OI و دفتر سفارش)",
   trend_ob_fvg: "پولبک روند (OB / FVG)",
   liquidity_sweep_reversal: "بازگشت شکار نقدینگی",
   breakout_retest: "شکست و پولبک (BOS)",
@@ -323,7 +334,9 @@ export function BotDashboard() {
 
         <Card>
           <CardHeader>
-            <CardTitle className="text-xs text-slate-500">امید ریاضی کل (Expectancy)</CardTitle>
+            <CardTitle className="text-xs text-slate-500">
+              <InfoTooltip term="Expectancy" label="امید ریاضی کل (Expectancy)" align="start" />
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <p
@@ -363,7 +376,9 @@ export function BotDashboard() {
         <div className="grid gap-4 lg:grid-cols-2">
           <Card>
             <CardHeader>
-              <CardTitle>رژیم فعال بازار</CardTitle>
+              <CardTitle>
+                <InfoTooltip term="Market Regime" label="رژیم فعال بازار" align="start" />
+              </CardTitle>
             </CardHeader>
             <CardContent className="flex flex-wrap gap-2">
               {Object.keys(status?.activeRegimes ?? {}).length === 0 ? (
@@ -500,8 +515,12 @@ export function BotDashboard() {
                   <TableHead>رژیم</TableHead>
                   <TableHead>نمونه‌ها</TableHead>
                   <TableHead>نرخ برد</TableHead>
-                  <TableHead>امید ریاضی (R)</TableHead>
-                  <TableHead>ضریب سود</TableHead>
+                  <TableHead>
+                    <InfoTooltip term="Expectancy" label="امید ریاضی (R)" />
+                  </TableHead>
+                  <TableHead>
+                    <InfoTooltip term="Profit Factor" label="ضریب سود" />
+                  </TableHead>
                   <TableHead>وضعیت خودکار</TableHead>
                 </TableRow>
               </TableHeader>

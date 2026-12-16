@@ -183,3 +183,44 @@ func TestEvaluateOrder_DailyDrawdownCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected circuit breaker trip at -2.6%%, got %+v", res)
 	}
 }
+
+func TestEvaluateOrder_ATRBasedSizingBounds(t *testing.T) {
+	mgr := NewManager(DefaultConfig())
+	sol := models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+
+	lowVol := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol:     sol,
+		Direction:  "LONG",
+		EntryPrice: 100,
+		StopLoss:   98,
+		TakeProfit: 106,
+		ATR:        1.5, // 1.5% ATR
+		ExpectedRR: 3.0,
+		Confidence: 85,
+		Equity:     10000,
+		Now:        now,
+	})
+	highVol := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol:     sol,
+		Direction:  "LONG",
+		EntryPrice: 100,
+		StopLoss:   98, // tight stop below 0.5 * ATR (= 3.0)
+		TakeProfit: 106,
+		ATR:        6.0, // 6.0% ATR
+		ExpectedRR: 3.0,
+		Confidence: 85,
+		Equity:     10000,
+		Now:        now,
+	})
+
+	if !lowVol.Approved || !highVol.Approved {
+		t.Fatalf("expected both orders approved: low=%+v high=%+v", lowVol, highVol)
+	}
+	if highVol.RiskPct < 0.5-1e-9 || highVol.RiskPct > 1.0+1e-9 {
+		t.Fatalf("expected riskPct within [0.5%%, 1.0%%], got %.4f%%", highVol.RiskPct)
+	}
+	if highVol.Quantity >= lowVol.Quantity {
+		t.Fatalf("expected higher ATR volatility to reduce position quantity (high=%.2f vs low=%.2f)", highVol.Quantity, lowVol.Quantity)
+	}
+}
