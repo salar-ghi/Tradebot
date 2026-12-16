@@ -15,13 +15,15 @@ import (
 	"tradebot/internal/models"
 	"tradebot/internal/priceaction"
 	"tradebot/internal/service"
+	"tradebot/internal/validation"
 )
 
 type API struct {
-	history *service.HistoryService
-	bot     *engine.Engine
-	stream  *market.StreamHub
-	data    data.DataService
+	history   *service.HistoryService
+	bot       *engine.Engine
+	stream    *market.StreamHub
+	data      data.DataService
+	validator *validation.Service
 }
 
 type ErrorResponse struct {
@@ -62,6 +64,10 @@ func (a *API) SetBot(bot *engine.Engine) {
 
 func (a *API) SetDataService(ds data.DataService) {
 	a.data = ds
+}
+
+func (a *API) SetValidator(v *validation.Service) {
+	a.validator = v
 }
 
 // Health godoc

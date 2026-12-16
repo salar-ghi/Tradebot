@@ -764,6 +764,128 @@
                 }
             }
         },
+        "/api/validate": {
+            "post": {
+                "description": "Runs rolling 70/30 out-of-sample validation across \u003e= 3 folds plus 1,000-iteration Monte Carlo simulation, applies approval gates (Sharpe \u003e 1.5, ProfitFactor \u003e 1.3, SampleSize \u003e= 30, MC p95 Drawdown \u003c= 15%), generates Persian explanations, and persists results to dbo.ValidationRuns.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Validation"
+                ],
+                "summary": "Run statistical Walk-Forward \u0026 Monte Carlo strategy validation",
+                "parameters": [
+                    {
+                        "description": "Validation request (empty strategyId or 'all' validates all 10 strategies)",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/validation.ValidateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/validation.ValidateResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "502": {
+                        "description": "Bad Gateway",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/validation/runs": {
+            "get": {
+                "description": "Loads persisted Walk-Forward \u0026 Monte Carlo validation reports from dbo.ValidationRuns with full Persian explanations and OOS/Monte Carlo metrics.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Validation"
+                ],
+                "summary": "List saved statistical validation reports",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Optional symbol filter (e.g. SOLUSDT, GC=F)",
+                        "name": "symbol",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Optional timeframe filter (e.g. 1h, 1d)",
+                        "name": "timeframe",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Optional strategyId filter",
+                        "name": "strategyId",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Maximum reports to return (default: 50, max: 200)",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ValidationRunsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/health": {
             "get": {
                 "description": "Returns backend service health status.",
@@ -786,6 +908,20 @@
         }
     },
     "definitions": {
+        "backtest.CostModel": {
+            "type": "object",
+            "properties": {
+                "feeBps": {
+                    "type": "number"
+                },
+                "slippageBps": {
+                    "type": "number"
+                },
+                "spreadBps": {
+                    "type": "number"
+                }
+            }
+        },
         "backtest.Metrics": {
             "type": "object",
             "properties": {
@@ -1201,6 +1337,17 @@
                     "type": "array",
                     "items": {
                         "type": "string"
+                    }
+                }
+            }
+        },
+        "handlers.ValidationRunsResponse": {
+            "type": "object",
+            "properties": {
+                "runs": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/validation.ValidationRunView"
                     }
                 }
             }
@@ -2250,6 +2397,333 @@
                 "SignalShort",
                 "SignalNeutral"
             ]
+        },
+        "validation.ApprovalGateResult": {
+            "type": "object",
+            "properties": {
+                "maxMonteCarloP95Dd": {
+                    "type": "number"
+                },
+                "minProfitFactor": {
+                    "type": "number"
+                },
+                "minSampleSize": {
+                    "type": "integer"
+                },
+                "minSharpe": {
+                    "type": "number"
+                },
+                "passedMonteCarloDd": {
+                    "type": "boolean"
+                },
+                "passedProfitFactor": {
+                    "type": "boolean"
+                },
+                "passedSampleSize": {
+                    "type": "boolean"
+                },
+                "passedSharpe": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "validation.ExplainFA": {
+            "type": "object",
+            "properties": {
+                "expectancy": {
+                    "type": "string"
+                },
+                "monteCarlo": {
+                    "type": "string"
+                },
+                "profitFactor": {
+                    "type": "string"
+                },
+                "sharpe": {
+                    "type": "string"
+                },
+                "summary": {
+                    "type": "string"
+                },
+                "verdict": {
+                    "type": "string"
+                }
+            }
+        },
+        "validation.FoldResult": {
+            "type": "object",
+            "properties": {
+                "foldIndex": {
+                    "type": "integer"
+                },
+                "inSample": {
+                    "$ref": "#/definitions/validation.WindowMetrics"
+                },
+                "outOfSample": {
+                    "$ref": "#/definitions/validation.WindowMetrics"
+                },
+                "testBars": {
+                    "type": "integer"
+                },
+                "testEnd": {
+                    "type": "string"
+                },
+                "testStart": {
+                    "type": "string"
+                },
+                "trainBars": {
+                    "type": "integer"
+                },
+                "trainEnd": {
+                    "type": "string"
+                },
+                "trainStart": {
+                    "type": "string"
+                }
+            }
+        },
+        "validation.MonteCarloSummary": {
+            "type": "object",
+            "properties": {
+                "iterations": {
+                    "type": "integer"
+                },
+                "p50MaxDrawdownPct": {
+                    "type": "number"
+                },
+                "p50NetReturnPct": {
+                    "type": "number"
+                },
+                "p5NetReturnPct": {
+                    "type": "number"
+                },
+                "p95MaxDrawdownPct": {
+                    "type": "number"
+                },
+                "profitableRunPct": {
+                    "type": "number"
+                }
+            }
+        },
+        "validation.ValidateRequest": {
+            "type": "object",
+            "properties": {
+                "feeBps": {
+                    "type": "number"
+                },
+                "folds": {
+                    "type": "integer"
+                },
+                "slippageBps": {
+                    "type": "number"
+                },
+                "spreadBps": {
+                    "type": "number"
+                },
+                "strategyId": {
+                    "type": "string"
+                },
+                "symbol": {
+                    "type": "string"
+                },
+                "timeframe": {
+                    "type": "string"
+                }
+            }
+        },
+        "validation.ValidateResponse": {
+            "type": "object",
+            "properties": {
+                "approvedCount": {
+                    "type": "integer"
+                },
+                "candleCount": {
+                    "type": "integer"
+                },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/validation.ValidationResult"
+                    }
+                },
+                "symbol": {
+                    "$ref": "#/definitions/models.Symbol"
+                },
+                "timeframe": {
+                    "type": "string"
+                }
+            }
+        },
+        "validation.ValidationResult": {
+            "type": "object",
+            "properties": {
+                "approved": {
+                    "type": "boolean"
+                },
+                "candleCount": {
+                    "type": "integer"
+                },
+                "category": {
+                    "type": "string"
+                },
+                "costModel": {
+                    "$ref": "#/definitions/backtest.CostModel"
+                },
+                "createdAt": {
+                    "type": "string"
+                },
+                "explainFa": {
+                    "$ref": "#/definitions/validation.ExplainFA"
+                },
+                "folds": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/validation.FoldResult"
+                    }
+                },
+                "foldsCount": {
+                    "type": "integer"
+                },
+                "gate": {
+                    "$ref": "#/definitions/validation.ApprovalGateResult"
+                },
+                "inSample": {
+                    "$ref": "#/definitions/validation.WindowMetrics"
+                },
+                "monteCarlo": {
+                    "$ref": "#/definitions/validation.MonteCarloSummary"
+                },
+                "outOfSample": {
+                    "$ref": "#/definitions/validation.WindowMetrics"
+                },
+                "rejectionReasonFa": {
+                    "type": "string"
+                },
+                "runId": {
+                    "type": "integer"
+                },
+                "strategyId": {
+                    "type": "string"
+                },
+                "strategyName": {
+                    "type": "string"
+                },
+                "strategyNameFa": {
+                    "type": "string"
+                },
+                "symbol": {
+                    "$ref": "#/definitions/models.Symbol"
+                },
+                "timeframe": {
+                    "type": "string"
+                }
+            }
+        },
+        "validation.ValidationRunView": {
+            "type": "object",
+            "properties": {
+                "approved": {
+                    "type": "boolean"
+                },
+                "createdAt": {
+                    "type": "string"
+                },
+                "exchangePair": {
+                    "type": "string"
+                },
+                "folds": {
+                    "type": "integer"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "monteCarloP5Return": {
+                    "type": "number"
+                },
+                "monteCarloP95Drawdown": {
+                    "type": "number"
+                },
+                "monteCarloRuns": {
+                    "type": "integer"
+                },
+                "oosExpectancyR": {
+                    "type": "number"
+                },
+                "oosMaxDrawdownPct": {
+                    "type": "number"
+                },
+                "oosNetReturnPct": {
+                    "type": "number"
+                },
+                "oosProfitFactor": {
+                    "type": "number"
+                },
+                "oosSampleSize": {
+                    "type": "integer"
+                },
+                "oosSharpe": {
+                    "type": "number"
+                },
+                "oosWinRate": {
+                    "type": "number"
+                },
+                "rejectionReasonFa": {
+                    "type": "string"
+                },
+                "result": {
+                    "$ref": "#/definitions/validation.ValidationResult"
+                },
+                "strategyId": {
+                    "type": "string"
+                },
+                "symbolId": {
+                    "type": "integer"
+                },
+                "timeframe": {
+                    "type": "string"
+                }
+            }
+        },
+        "validation.WindowMetrics": {
+            "type": "object",
+            "properties": {
+                "avgLossR": {
+                    "type": "number"
+                },
+                "avgWinR": {
+                    "type": "number"
+                },
+                "expectancyR": {
+                    "type": "number"
+                },
+                "lossCount": {
+                    "type": "integer"
+                },
+                "maxDrawdownPct": {
+                    "type": "number"
+                },
+                "maxDrawdownR": {
+                    "type": "number"
+                },
+                "netReturnPct": {
+                    "type": "number"
+                },
+                "profitFactor": {
+                    "type": "number"
+                },
+                "sampleSize": {
+                    "type": "integer"
+                },
+                "sharpeRatio": {
+                    "type": "number"
+                },
+                "winCount": {
+                    "type": "integer"
+                },
+                "winRate": {
+                    "type": "number"
+                }
+            }
         }
     }
 }

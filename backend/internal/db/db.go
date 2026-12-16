@@ -181,6 +181,29 @@ func (s *Store) Migrate(ctx context.Context) error {
 			FetchedAt DATETIME2 NOT NULL,
 			CONSTRAINT UQ_CoinMetrics_ExchangePair UNIQUE (ExchangePair)
 		);`,
+		`IF OBJECT_ID('dbo.ValidationRuns', 'U') IS NULL
+		CREATE TABLE dbo.ValidationRuns (
+			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
+			SymbolId BIGINT NOT NULL,
+			Timeframe NVARCHAR(10) NOT NULL,
+			StrategyId NVARCHAR(60) NOT NULL,
+			Folds INT NOT NULL,
+			OOSSampleSize INT NOT NULL,
+			OOSSharpe FLOAT NOT NULL,
+			OOSProfitFactor FLOAT NOT NULL,
+			OOSExpectancyR FLOAT NOT NULL,
+			OOSWinRate FLOAT NOT NULL,
+			OOSNetReturnPct FLOAT NOT NULL,
+			OOSMaxDrawdownPct FLOAT NOT NULL,
+			MonteCarloRuns INT NOT NULL,
+			MonteCarloP95Drawdown FLOAT NOT NULL,
+			MonteCarloP5Return FLOAT NOT NULL,
+			Approved BIT NOT NULL,
+			RejectionReasonFA NVARCHAR(MAX) NOT NULL CONSTRAINT DF_ValidationRuns_RejectionReasonFA DEFAULT '',
+			ResultJSON NVARCHAR(MAX) NOT NULL,
+			CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_ValidationRuns_CreatedAt DEFAULT SYSUTCDATETIME(),
+			CONSTRAINT FK_ValidationRuns_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id)
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {

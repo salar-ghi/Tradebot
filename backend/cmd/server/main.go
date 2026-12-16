@@ -23,6 +23,7 @@ import (
 	"tradebot/internal/market"
 	"tradebot/internal/risk"
 	"tradebot/internal/service"
+	"tradebot/internal/validation"
 )
 
 // @title Tradebot API
@@ -56,6 +57,7 @@ func main() {
 	historySvc.SetMetricsClient(metricsClient)
 
 	dataSvc := data.NewService(historySvc, binanceClient, fundingClient, metricsClient, calendarClient, data.DefaultConfig())
+	validatorSvc := validation.NewService(dataSvc, store)
 	streamHub := market.NewStreamHub(yahooClient, store, market.DefaultStreamConfig())
 	paperBroker := engine.NewPaperBroker(store, 10000.0)
 	botEngine := engine.NewEngine(store, historySvc, paperBroker, risk.NewManager(risk.DefaultConfig()))
@@ -66,6 +68,7 @@ func main() {
 	api.SetBot(botEngine)
 	api.SetStreamHub(streamHub)
 	api.SetDataService(dataSvc)
+	api.SetValidator(validatorSvc)
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -98,6 +101,8 @@ func main() {
 		r.Get("/api/metrics", api.Metrics)
 		r.Get("/api/price-action", api.PriceAction)
 		r.Get("/api/analyze", api.Analyze)
+		r.Post("/api/validate", api.Validate)
+		r.Get("/api/validation/runs", api.ValidationRuns)
 		r.Post("/api/backtest", api.RunBacktest)
 		r.Get("/api/backtest/runs", api.BacktestRuns)
 		r.Get("/api/bot/status", api.BotStatus)
