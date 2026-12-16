@@ -68,6 +68,26 @@ func (s *stubStore) ListBacktestRuns(_ context.Context, _ int64, _, _ string, _ 
 func (s *stubStore) ListStrategyStats(_ context.Context, _ int64, _, _ string) ([]models.StrategyStat, error) {
 	return s.stats, nil
 }
+func (s *stubStore) GetDatasetPriceStats(_ context.Context, _ int64) (*models.DatasetPriceStats, error) {
+	stats := &models.DatasetPriceStats{CandleCount: len(s.candles)}
+	var latest time.Time
+	for _, c := range s.candles {
+		if stats.High == nil || c.High > *stats.High {
+			v := c.High
+			stats.High = &v
+		}
+		if stats.Low == nil || c.Low < *stats.Low {
+			v := c.Low
+			stats.Low = &v
+		}
+		if latest.IsZero() || !c.OpenTime.Before(latest) {
+			latest = c.OpenTime
+			v := c.Close
+			stats.LatestClose = &v
+		}
+	}
+	return stats, nil
+}
 func (s *stubStore) OpenPaperTrade(_ context.Context, _ models.Trade) (int64, error) {
 	return 1, nil
 }
@@ -551,4 +571,112 @@ func TestStreamSSEEndpoint(t *testing.T) {
 	if ev.Close != 2653.5 || ev.OpenTime.IsZero() {
 		t.Fatalf("unexpected SSE event payload: %+v", ev)
 	}
+}
+
+type stubMetrics struct {
+	coin *market.CoinMetrics
+	err  error
+}
+
+func (s *stubMetrics) GetCryptoMetrics(_ context.Context, pair string) (*market.CoinMetrics, bool, error) {
+	if s.err != nil {
+		return nil, false, s.err
+	}
+	if s.coin != nil {
+		cp := *s.coin
+		cp.ExchangePair = pair
+		return &cp, false, nil
+	}
+	return nil, false, errors.New("no mock metrics")
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	t.Run("missing symbol returns 400", func(t *testing.T) {
+		svc := service.NewHistoryServiceWithDeps(&stubStore{}, &stubBinance{}, &stubYahoo{})
+		api := NewAPI(svc)
+		rec := httptest.NewRecorder()
+		api.Metrics(rec, httptest.NewRequest(http.MethodGet, "/api/metrics", nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+	})
+
+	t.Run("crypto returns coingecko metrics and dataset high/low", func(t *testing.T) {
+		mcCap := 84200000000.0
+		ath := 293.31
+		athPct := -80.9
+		atl := 0.5
+		atlPct := 11074.5
+		sup := 595000000.0
+		cp := 56.12
+
+		svc := service.NewHistoryServiceWithDeps(&stubStore{
+			sym: &models.Symbol{ID: 1, ExchangePair: "SOLUSDT", DisplayName: "سولانا", AssetClass: models.AssetCrypto},
+			candles: []models.Candle{
+				{OpenTime: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), High: 112.5, Low: 48.2, Close: 56.0},
+			},
+		}, &stubBinance{}, &stubYahoo{})
+		svc.SetMetricsClient(&stubMetrics{
+			coin: &market.CoinMetrics{
+				CoinGeckoID:       "solana",
+				Currency:          "usd",
+				CurrentPrice:      &cp,
+				MarketCap:         &mcCap,
+				CirculatingSupply: &sup,
+				ATH:               &ath,
+				ATHChangePct:      &athPct,
+				ATL:               &atl,
+				ATLChangePct:      &atlPct,
+				FetchedAt:         time.Now().UTC(),
+			},
+		})
+		api := NewAPI(svc)
+
+		rec := httptest.NewRecorder()
+		api.Metrics(rec, httptest.NewRequest(http.MethodGet, "/api/metrics?symbol=SOLUSDT", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+
+		var body service.AssetMetricsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode error: %v", err)
+		}
+		if body.MarketCap == nil || *body.MarketCap != mcCap {
+			t.Fatalf("MarketCap = %v, want %v", body.MarketCap, mcCap)
+		}
+		if body.ATH == nil || *body.ATH != ath || body.ATL == nil || *body.ATL != atl {
+			t.Fatalf("unexpected ATH/ATL: %+v", body)
+		}
+		if body.DatasetHigh == nil || *body.DatasetHigh != 112.5 || body.DatasetLow == nil || *body.DatasetLow != 48.2 {
+			t.Fatalf("unexpected Dataset High/Low: %+v", body)
+		}
+	})
+
+	t.Run("forex returns dataset high/low with nil market cap", func(t *testing.T) {
+		svc := service.NewHistoryServiceWithDeps(&stubStore{
+			sym: &models.Symbol{ID: 2, ExchangePair: "GC=F", DisplayName: "طلا", AssetClass: models.AssetForex},
+			candles: []models.Candle{
+				{OpenTime: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), High: 3745.0, Low: 3580.0, Close: 3711.5},
+			},
+		}, &stubBinance{}, &stubYahoo{})
+		api := NewAPI(svc)
+
+		rec := httptest.NewRecorder()
+		api.Metrics(rec, httptest.NewRequest(http.MethodGet, "/api/metrics?symbol=GC%3DF", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+
+		var body service.AssetMetricsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode error: %v", err)
+		}
+		if body.MarketCap != nil || body.ATH != nil || body.ATL != nil {
+			t.Fatalf("expected nil crypto metrics for forex, got %+v", body)
+		}
+		if body.DatasetHigh == nil || *body.DatasetHigh != 3745.0 || body.DatasetLow == nil || *body.DatasetLow != 3580.0 {
+			t.Fatalf("expected Dataset High/Low 3745/3580, got %+v", body)
+		}
+	})
 }

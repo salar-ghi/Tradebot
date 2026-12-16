@@ -25,9 +25,11 @@ import {
 import {
   fetchCachedSymbols,
   fetchHistory,
+  fetchMetrics,
   fetchPriceAction,
   fetchTimeframes,
   searchSymbols,
+  type AssetMetricsResponse,
   type HistoryResponse,
   type LiveCandleEvent,
   type PriceActionResponse,
@@ -46,6 +48,22 @@ const PA_LAYER_ITEMS: Array<{ key: keyof PriceActionLayers; label: string; dotCl
 
 function formatPrice(value: number): string {
   return value.toLocaleString("en-US", { maximumFractionDigits: 8 });
+}
+
+function formatCompactUSD(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "N/A";
+  const abs = Math.abs(value);
+  if (abs >= 1e12) return `$${(value / 1e12).toFixed(2)}T`;
+  if (abs >= 1e9) return `$${(value / 1e9).toFixed(1)}B`;
+  if (abs >= 1e6) return `$${(value / 1e6).toFixed(1)}M`;
+  if (abs >= 1e3) return `$${(value / 1e3).toFixed(1)}K`;
+  return `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+}
+
+function formatSignedPct(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  const sign = value > 0 ? "+" : "";
+  return `${sign}${value.toFixed(1)}%`;
 }
 
 function getDefaultChartHeight(): number {
@@ -100,6 +118,8 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   const [paLoading, setPaLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryResponse | null>(null);
+  const [metrics, setMetrics] = useState<AssetMetricsResponse | null>(null);
+  const [metricsLoading, setMetricsLoading] = useState(false);
   const [priceAction, setPriceAction] = useState<PriceActionResponse | null>(null);
   const [showPriceAction, setShowPriceAction] = useState(false);
   const [paLayers, setPaLayers] = useState<PriceActionLayers>(DEFAULT_PA_LAYERS);
@@ -116,6 +136,7 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   const skipSearchRef = useRef(true);
   const searchSeqRef = useRef(0);
   const paSeqRef = useRef(0);
+  const metricsSeqRef = useRef(0);
   const hasCustomHeightRef = useRef(false);
   const showPriceActionRef = useRef(false);
   showPriceActionRef.current = showPriceAction;
@@ -208,6 +229,26 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
     }
   }, []);
 
+  const loadMetrics = useCallback(async (exchangePair: string) => {
+    const seq = ++metricsSeqRef.current;
+    setMetrics((prev) => (prev?.symbol.exchangePair === exchangePair ? prev : null));
+    setMetricsLoading(true);
+    try {
+      const m = await fetchMetrics(exchangePair);
+      if (metricsSeqRef.current === seq) {
+        setMetrics(m);
+      }
+    } catch {
+      if (metricsSeqRef.current === seq) {
+        setMetrics(null);
+      }
+    } finally {
+      if (metricsSeqRef.current === seq) {
+        setMetricsLoading(false);
+      }
+    }
+  }, []);
+
   const loadHistory = useCallback(
     async (symbol: string, tf: string, force = false) => {
       skipSearchRef.current = true;
@@ -227,6 +268,7 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
         setPriceFlash(null);
         setQuery(data.symbol.displayName);
         setTimeframe(data.timeframe);
+        void loadMetrics(data.symbol.exchangePair);
         if (showPriceActionRef.current) {
           void runPriceAction(data.symbol.exchangePair, data.timeframe);
         } else {
@@ -239,7 +281,7 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
         setLoading(false);
       }
     },
-    [loadMeta, runPriceAction]
+    [loadMeta, loadMetrics, runPriceAction]
   );
 
   const togglePriceAction = useCallback(async () => {
@@ -328,6 +370,16 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
       biasText,
     };
   }, [priceAction, showPriceAction]);
+
+  const displayCurrentPrice = lastPrice ?? metrics?.currentPrice ?? null;
+  const athDistancePct =
+    displayCurrentPrice !== null && metrics?.ath != null && metrics.ath > 0
+      ? ((displayCurrentPrice - metrics.ath) / metrics.ath) * 100
+      : (metrics?.athChangePercentage ?? null);
+  const atlDistancePct =
+    displayCurrentPrice !== null && metrics?.atl != null && metrics.atl > 0
+      ? ((displayCurrentPrice - metrics.atl) / metrics.atl) * 100
+      : (metrics?.atlChangePercentage ?? null);
 
   return (
     <div
@@ -594,6 +646,105 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
                       </>
                     )}
                   </Button>
+                </div>
+              </div>
+
+              <div
+                className={`grid grid-cols-2 gap-2 rounded-xl border p-2.5 text-xs sm:grid-cols-3 lg:grid-cols-5 ${
+                  isFullscreen
+                    ? "border-slate-800 bg-slate-900/90 text-slate-200"
+                    : "border-slate-200 bg-white/90 text-slate-700"
+                }`}
+              >
+                <div className="flex flex-col gap-0.5 rounded-lg px-2 py-1">
+                  <span className={isFullscreen ? "text-slate-400" : "text-slate-500"}>
+                    قیمت لحظه‌ای
+                  </span>
+                  <span
+                    dir="ltr"
+                    className={`font-mono text-sm font-semibold transition-colors duration-300 ${
+                      priceFlash === "up"
+                        ? "text-emerald-500"
+                        : priceFlash === "down"
+                          ? "text-rose-500"
+                          : isFullscreen
+                            ? "text-slate-100"
+                            : "text-slate-900"
+                    }`}
+                  >
+                    {displayCurrentPrice != null ? `$${formatPrice(displayCurrentPrice)}` : "N/A"}
+                  </span>
+                </div>
+
+                <div className="flex flex-col gap-0.5 rounded-lg px-2 py-1">
+                  <span className={isFullscreen ? "text-slate-400" : "text-slate-500"}>
+                    سقف تاریخی (ATH)
+                  </span>
+                  <div dir="ltr" className="flex items-baseline justify-end gap-1.5 font-mono">
+                    <span className="text-sm font-semibold">
+                      {metricsLoading && !metrics
+                        ? "..."
+                        : metrics?.ath != null
+                          ? `$${formatPrice(metrics.ath)}`
+                          : "N/A"}
+                    </span>
+                    {athDistancePct != null && (
+                      <span
+                        className={`text-[11px] font-medium ${
+                          athDistancePct >= 0 ? "text-emerald-500" : "text-rose-500"
+                        }`}
+                      >
+                        {formatSignedPct(athDistancePct)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-0.5 rounded-lg px-2 py-1">
+                  <span className={isFullscreen ? "text-slate-400" : "text-slate-500"}>
+                    کف تاریخی (ATL)
+                  </span>
+                  <div dir="ltr" className="flex items-baseline justify-end gap-1.5 font-mono">
+                    <span className="text-sm font-semibold">
+                      {metricsLoading && !metrics
+                        ? "..."
+                        : metrics?.atl != null
+                          ? `$${formatPrice(metrics.atl)}`
+                          : "N/A"}
+                    </span>
+                    {atlDistancePct != null && (
+                      <span className="text-[11px] font-medium text-emerald-500">
+                        {formatSignedPct(atlDistancePct)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-0.5 rounded-lg px-2 py-1">
+                  <span className={isFullscreen ? "text-slate-400" : "text-slate-500"}>
+                    ارزش بازار (Market Cap)
+                  </span>
+                  <div dir="ltr" className="flex items-baseline justify-end gap-1.5 font-mono">
+                    <span className="text-sm font-semibold">
+                      {metricsLoading && !metrics ? "..." : formatCompactUSD(metrics?.marketCap)}
+                    </span>
+                    {metrics?.marketCapRank != null && (
+                      <span className={isFullscreen ? "text-[11px] text-slate-400" : "text-[11px] text-slate-500"}>
+                        #{metrics.marketCapRank}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="col-span-2 flex flex-col gap-0.5 rounded-lg px-2 py-1 sm:col-span-1">
+                  <span className={isFullscreen ? "text-slate-400" : "text-slate-500"}>
+                    سقف / کف دیتاست
+                  </span>
+                  <span dir="ltr" className="font-mono text-xs font-medium">
+                    {metrics?.datasetHigh != null && metrics?.datasetLow != null
+                      ? `${formatPrice(metrics.datasetHigh)} / ${formatPrice(metrics.datasetLow)}`
+                      : "N/A"}
+                  </span>
                 </div>
               </div>
 

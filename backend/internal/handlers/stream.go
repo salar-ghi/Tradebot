@@ -15,8 +15,17 @@ func (a *API) SetStreamHub(hub *market.StreamHub) {
 	a.stream = hub
 }
 
-// Stream provides an SSE feed of LiveCandleEvent JSON messages for a symbol and timeframe,
-// plus real-time prediction resolution events for that symbol.
+// Stream godoc
+// @Summary Stream live candle ticks and matching prediction events (SSE)
+// @Description Opens a text/event-stream feed emitting LiveCandleEvent JSON messages from Binance WebSocket or Yahoo polling.
+// @Tags Stream
+// @Produce text/event-stream
+// @Param symbol query string true "Symbol query or exchange pair (e.g. SOLUSDT, GC=F)"
+// @Param timeframe query string false "Candle interval (default: 1d)"
+// @Success 200 {object} market.LiveCandleEvent
+// @Failure 400 {object} ErrorResponse
+// @Failure 503 {object} ErrorResponse
+// @Router /api/stream [get]
 func (a *API) Stream(w http.ResponseWriter, r *http.Request) {
 	if a.stream == nil {
 		writeErr(w, http.StatusServiceUnavailable, "live stream is not initialized")
@@ -114,7 +123,14 @@ func (a *API) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// BotStream provides an SSE feed of real-time prediction creation/resolution events for the Bot Dashboard.
+// BotStream godoc
+// @Summary Stream real-time bot prediction updates (SSE)
+// @Description Opens a text/event-stream feed emitting PredictionUpdateEvent payloads as predictions are created or resolved.
+// @Tags Stream
+// @Produce text/event-stream
+// @Success 200 {object} engine.PredictionUpdateEvent
+// @Failure 503 {object} ErrorResponse
+// @Router /api/bot/stream [get]
 func (a *API) BotStream(w http.ResponseWriter, r *http.Request) {
 	if a.bot == nil {
 		writeErr(w, http.StatusServiceUnavailable, "bot engine is not initialized")

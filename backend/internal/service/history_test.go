@@ -135,6 +135,33 @@ func (f *fakeStore) ListStrategyStats(_ context.Context, _ int64, _, _ string) (
 	return []models.StrategyStat{}, nil
 }
 
+func (f *fakeStore) GetDatasetPriceStats(_ context.Context, symbolID int64) (*models.DatasetPriceStats, error) {
+	stats := &models.DatasetPriceStats{}
+	var latest time.Time
+	for _, candles := range f.candles {
+		for _, c := range candles {
+			if c.SymbolID != 0 && c.SymbolID != symbolID {
+				continue
+			}
+			stats.CandleCount++
+			if stats.High == nil || c.High > *stats.High {
+				v := c.High
+				stats.High = &v
+			}
+			if stats.Low == nil || c.Low < *stats.Low {
+				v := c.Low
+				stats.Low = &v
+			}
+			if latest.IsZero() || !c.OpenTime.Before(latest) {
+				latest = c.OpenTime
+				v := c.Close
+				stats.LatestClose = &v
+			}
+		}
+	}
+	return stats, nil
+}
+
 type fakeBinance struct {
 	valid       bool
 	validateErr error

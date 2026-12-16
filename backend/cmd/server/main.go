@@ -12,7 +12,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	httpSwagger "github.com/swaggo/http-swagger/v2"
 
+	_ "tradebot/docs"
 	"tradebot/internal/config"
 	"tradebot/internal/db"
 	"tradebot/internal/engine"
@@ -22,6 +24,10 @@ import (
 	"tradebot/internal/service"
 )
 
+// @title Tradebot API
+// @version 1.0
+// @description Market history cache, deterministic Price Action analysis, walk-forward backtester, autonomous Paper Trading engine, live SSE streams, and CoinGecko asset metrics.
+// @BasePath /
 func main() {
 	cfg := config.Load()
 
@@ -62,9 +68,13 @@ func main() {
 		MaxAge:           300,
 	}))
 
-	// Long-lived SSE endpoints must not be wrapped by middleware.Timeout.
+	// Long-lived SSE endpoints and interactive Swagger UI.
 	r.Get("/api/stream", api.Stream)
 	r.Get("/api/bot/stream", api.BotStream)
+	r.Get("/swagger", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/swagger/index.html", http.StatusMovedPermanently)
+	})
+	r.Get("/swagger/*", httpSwagger.WrapHandler)
 
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.Timeout(120 * time.Second))
@@ -73,6 +83,7 @@ func main() {
 		r.Get("/api/search", api.Search)
 		r.Get("/api/symbols", api.CachedSymbols)
 		r.Get("/api/history", api.History)
+		r.Get("/api/metrics", api.Metrics)
 		r.Get("/api/price-action", api.PriceAction)
 		r.Post("/api/backtest", api.RunBacktest)
 		r.Get("/api/backtest/runs", api.BacktestRuns)

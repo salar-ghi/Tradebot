@@ -340,6 +340,34 @@ export function botStreamURL(): string {
   return `${API_BASE}/api/bot/stream`;
 }
 
+export type AssetMetricsResponse = {
+  symbol: SymbolInfo;
+  currency: string;
+  source: string;
+  cached: boolean;
+  coinGeckoId?: string;
+  currentPrice?: number | null;
+  marketCap?: number | null;
+  marketCapRank?: number | null;
+  circulatingSupply?: number | null;
+  ath?: number | null;
+  athChangePercentage?: number | null;
+  athDate?: string | null;
+  atl?: number | null;
+  atlChangePercentage?: number | null;
+  atlDate?: string | null;
+  datasetHigh?: number | null;
+  datasetLow?: number | null;
+  datasetCandleCount: number;
+  fetchedAt?: string | null;
+  metricsWarning?: string;
+};
+
+export function fetchMetrics(symbol: string) {
+  const params = new URLSearchParams({ symbol });
+  return getJSON<AssetMetricsResponse>(`/api/metrics?${params.toString()}`);
+}
+
 export function fetchBotStrategyStats() {
   return getJSON<{ stats: StrategyStatItem[] }>("/api/bot/strategy-stats");
 }

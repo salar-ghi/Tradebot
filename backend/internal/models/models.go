@@ -84,6 +84,32 @@ type Prediction struct {
 	ResolvedAt   *time.Time `json:"resolvedAt,omitempty"`
 }
 
+type CoinMetrics struct {
+	ExchangePair      string     `json:"exchangePair"`
+	CoinGeckoID       string     `json:"coinGeckoId"`
+	Currency          string     `json:"currency"`
+	CurrentPrice      *float64   `json:"currentPrice,omitempty"`
+	MarketCap         *float64   `json:"marketCap,omitempty"`
+	MarketCapRank     *int       `json:"marketCapRank,omitempty"`
+	CirculatingSupply *float64   `json:"circulatingSupply,omitempty"`
+	ATH               *float64   `json:"ath,omitempty"`
+	ATHChangePct      *float64   `json:"athChangePercentage,omitempty"`
+	ATHDate           *time.Time `json:"athDate,omitempty"`
+	ATL               *float64   `json:"atl,omitempty"`
+	ATLChangePct      *float64   `json:"atlChangePercentage,omitempty"`
+	ATLDate           *time.Time `json:"atlDate,omitempty"`
+	FetchedAt         time.Time  `json:"fetchedAt"`
+}
+
+type DatasetPriceStats struct {
+	CandleCount   int        `json:"candleCount"`
+	High          *float64   `json:"high,omitempty"`
+	Low           *float64   `json:"low,omitempty"`
+	LatestClose   *float64   `json:"latestClose,omitempty"`
+	FirstOpenTime *time.Time `json:"firstOpenTime,omitempty"`
+	LastOpenTime  *time.Time `json:"lastOpenTime,omitempty"`
+}
+
 type OpenPaperTrade struct {
 	ID           int64
 	PredictionID *int64

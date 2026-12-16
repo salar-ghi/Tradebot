@@ -1,0 +1,1259 @@
+basePath: /
+definitions:
+  backtest.Metrics:
+    properties:
+      averageMae:
+        type: number
+      averageMfe:
+        type: number
+      avgLossR:
+        description: positive magnitude of average loss in R
+        type: number
+      avgWinR:
+        type: number
+      expectancyR:
+        type: number
+      lossCount:
+        type: integer
+      maxDrawdownPct:
+        type: number
+      maxDrawdownR:
+        type: number
+      netPnlPct:
+        type: number
+      profitFactor:
+        type: number
+      totalTrades:
+        type: integer
+      winCount:
+        type: integer
+      winRate:
+        description: 0..1 probability of win
+        type: number
+    type: object
+  backtest.Result:
+    properties:
+      filteredOut:
+        type: integer
+      metrics:
+        $ref: '#/definitions/backtest.Metrics'
+      run:
+        $ref: '#/definitions/models.BacktestRun'
+      stats:
+        items:
+          $ref: '#/definitions/models.StrategyStat'
+        type: array
+      trades:
+        items:
+          $ref: '#/definitions/models.Trade'
+        type: array
+    type: object
+  engine.DecisionLog:
+    properties:
+      action:
+        description: '"OPENED" | "SKIPPED" | "RESOLVED" | "KILL_SWITCH"'
+        type: string
+      reason:
+        type: string
+      strategyId:
+        type: string
+      symbol:
+        type: string
+      time:
+        type: string
+      timeframe:
+        type: string
+    type: object
+  engine.KillSwitchResponse:
+    properties:
+      closedPositions:
+        type: integer
+      status:
+        $ref: '#/definitions/engine.Status'
+    type: object
+  engine.Position:
+    properties:
+      currentPrice:
+        type: number
+      entryPrice:
+        type: number
+      fees:
+        type: number
+      openedAt:
+        type: string
+      predictionId:
+        type: integer
+      quantity:
+        type: number
+      regime:
+        type: string
+      side:
+        type: string
+      slippage:
+        type: number
+      stopLoss:
+        type: number
+      strategyId:
+        type: string
+      symbol:
+        $ref: '#/definitions/models.Symbol'
+      takeProfit:
+        type: number
+      timeframe:
+        type: string
+      tradeId:
+        type: integer
+      unrealizedPnl:
+        type: number
+    type: object
+  engine.PredictionUpdateEvent:
+    properties:
+      event:
+        description: '"CREATED" | "RESOLVED"'
+        type: string
+      prediction:
+        $ref: '#/definitions/models.Prediction'
+    type: object
+  engine.StartOptions:
+    properties:
+      pollIntervalSec:
+        type: integer
+      symbols:
+        items:
+          type: string
+        type: array
+      timeframes:
+        items:
+          type: string
+        type: array
+    type: object
+  engine.Status:
+    properties:
+      activeRegimes:
+        additionalProperties:
+          type: string
+        type: object
+      cashEquity:
+        type: number
+      dailyPnlPct:
+        type: number
+      equity:
+        type: number
+      killSwitchActive:
+        type: boolean
+      lastError:
+        type: string
+      lastTickAt:
+        type: string
+      mode:
+        type: string
+      openPositions:
+        items:
+          $ref: '#/definitions/engine.Position'
+        type: array
+      openPositionsCount:
+        type: integer
+      recentDecisions:
+        items:
+          $ref: '#/definitions/engine.DecisionLog'
+        type: array
+      running:
+        type: boolean
+      unrealizedPnl:
+        type: number
+      watchedSymbols:
+        items:
+          type: string
+        type: array
+      watchedTimeframes:
+        items:
+          type: string
+        type: array
+    type: object
+  handlers.BotPredictionsResponse:
+    properties:
+      predictions:
+        items:
+          $ref: '#/definitions/models.Prediction'
+        type: array
+    type: object
+  handlers.BotStrategyStatsResponse:
+    properties:
+      stats:
+        items:
+          $ref: '#/definitions/models.StrategyStat'
+        type: array
+    type: object
+  handlers.CachedSymbolsResponse:
+    properties:
+      symbols:
+        items:
+          $ref: '#/definitions/models.SymbolSummary'
+        type: array
+    type: object
+  handlers.ErrorResponse:
+    properties:
+      error:
+        type: string
+    type: object
+  handlers.HealthResponse:
+    properties:
+      status:
+        type: string
+    type: object
+  handlers.SearchResponse:
+    properties:
+      results:
+        items:
+          $ref: '#/definitions/models.SearchResult'
+        type: array
+    type: object
+  handlers.TimeframesResponse:
+    properties:
+      timeframes:
+        items:
+          type: string
+        type: array
+    type: object
+  market.LiveCandleEvent:
+    properties:
+      close:
+        type: number
+      high:
+        type: number
+      isClosed:
+        type: boolean
+      low:
+        type: number
+      open:
+        type: number
+      openTime:
+        type: string
+      symbol:
+        type: string
+      timeframe:
+        type: string
+      volume:
+        type: number
+    type: object
+  models.AssetClass:
+    enum:
+    - crypto
+    - forex
+    type: string
+    x-enum-varnames:
+    - AssetCrypto
+    - AssetForex
+  models.BacktestRun:
+    properties:
+      createdAt:
+        type: string
+      endDate:
+        type: string
+      exchangePair:
+        type: string
+      expectancyR:
+        type: number
+      id:
+        type: integer
+      maxDrawdownPct:
+        type: number
+      netPnlPct:
+        type: number
+      profitFactor:
+        type: number
+      startDate:
+        type: string
+      strategyId:
+        type: string
+      symbolId:
+        type: integer
+      timeframe:
+        type: string
+      totalTrades:
+        type: integer
+      winRate:
+        type: number
+    type: object
+  models.Candle:
+    properties:
+      close:
+        type: number
+      high:
+        type: number
+      id:
+        type: integer
+      low:
+        type: number
+      open:
+        type: number
+      openTime:
+        type: string
+      symbolId:
+        type: integer
+      timeframe:
+        type: string
+      volume:
+        type: number
+    type: object
+  models.DatasetMeta:
+    properties:
+      candleCount:
+        type: integer
+      fetchedAt:
+        type: string
+      firstOpenTime:
+        type: string
+      id:
+        type: integer
+      lastOpenTime:
+        type: string
+      source:
+        type: string
+      symbolId:
+        type: integer
+      timeframe:
+        type: string
+    type: object
+  models.HistoryResponse:
+    properties:
+      candleCount:
+        type: integer
+      candles:
+        items:
+          $ref: '#/definitions/models.Candle'
+        type: array
+      meta:
+        $ref: '#/definitions/models.DatasetMeta'
+      source:
+        description: '"cache" | "download"'
+        type: string
+      symbol:
+        $ref: '#/definitions/models.Symbol'
+      timeframe:
+        type: string
+    type: object
+  models.Prediction:
+    properties:
+      actualR:
+        type: number
+      confidence:
+        type: number
+      createdAt:
+        type: string
+      direction:
+        description: '"LONG" | "SHORT"'
+        type: string
+      entryPrice:
+        type: number
+      exchangePair:
+        type: string
+      expectedRR:
+        type: number
+      id:
+        type: integer
+      mae:
+        type: number
+      mfe:
+        type: number
+      reasonJson:
+        type: string
+      regime:
+        type: string
+      resolvedAt:
+        type: string
+      status:
+        description: '"PENDING" | "WIN" | "LOSS" | "EXPIRED"'
+        type: string
+      stopLoss:
+        type: number
+      strategyId:
+        type: string
+      symbolId:
+        type: integer
+      takeProfit:
+        type: number
+      timeframe:
+        type: string
+    type: object
+  models.SearchResult:
+    properties:
+      assetClass:
+        $ref: '#/definitions/models.AssetClass'
+      displayName:
+        type: string
+      exchangePair:
+        type: string
+      queryName:
+        type: string
+    type: object
+  models.StrategyStat:
+    properties:
+      avgLossR:
+        type: number
+      avgWinR:
+        type: number
+      exchangePair:
+        type: string
+      expectancyR:
+        type: number
+      id:
+        type: integer
+      isEnabled:
+        type: boolean
+      maxDrawdownR:
+        type: number
+      profitFactor:
+        type: number
+      regime:
+        type: string
+      sampleSize:
+        type: integer
+      strategyId:
+        type: string
+      symbolId:
+        type: integer
+      timeframe:
+        type: string
+      updatedAt:
+        type: string
+      winRate:
+        type: number
+    type: object
+  models.Symbol:
+    properties:
+      assetClass:
+        $ref: '#/definitions/models.AssetClass'
+      createdAt:
+        type: string
+      displayName:
+        type: string
+      exchangePair:
+        type: string
+      id:
+        type: integer
+      queryName:
+        type: string
+    type: object
+  models.SymbolSummary:
+    properties:
+      cachedTimeframes:
+        items:
+          type: string
+        type: array
+      symbol:
+        $ref: '#/definitions/models.Symbol'
+    type: object
+  models.Trade:
+    properties:
+      closedAt:
+        type: string
+      entryPrice:
+        type: number
+      exitPrice:
+        type: number
+      fees:
+        type: number
+      id:
+        type: integer
+      mae:
+        type: number
+      mfe:
+        type: number
+      mode:
+        description: '"BACKTEST" | "PAPER" | "LIVE"'
+        type: string
+      openedAt:
+        type: string
+      pnl:
+        type: number
+      pnlR:
+        type: number
+      predictionId:
+        type: integer
+      quantity:
+        type: number
+      regime:
+        type: string
+      side:
+        description: '"LONG" | "SHORT"'
+        type: string
+      slippage:
+        type: number
+      symbolId:
+        type: integer
+    type: object
+  priceaction.Direction:
+    enum:
+    - bullish
+    - bearish
+    - neutral
+    type: string
+    x-enum-varnames:
+    - DirectionBullish
+    - DirectionBearish
+    - DirectionNeutral
+  priceaction.FVG:
+    properties:
+      bottom:
+        type: number
+      direction:
+        $ref: '#/definitions/priceaction.Direction'
+      endTime:
+        type: string
+      mitigated:
+        type: boolean
+      startTime:
+        type: string
+      top:
+        type: number
+    type: object
+  priceaction.LiquidityLevel:
+    properties:
+      price:
+        type: number
+      swept:
+        type: boolean
+      times:
+        items:
+          type: string
+        type: array
+      touches:
+        type: integer
+      type:
+        $ref: '#/definitions/priceaction.LiquidityType'
+    type: object
+  priceaction.LiquidityType:
+    enum:
+    - EQH
+    - EQL
+    type: string
+    x-enum-varnames:
+    - LiquidityEQH
+    - LiquidityEQL
+  priceaction.OrderBlock:
+    properties:
+      bottom:
+        type: number
+      direction:
+        $ref: '#/definitions/priceaction.Direction'
+      endTime:
+        type: string
+      mitigated:
+        type: boolean
+      startTime:
+        type: string
+      top:
+        type: number
+    type: object
+  priceaction.PriceRangeLevel:
+    properties:
+      endTime:
+        type: string
+      high:
+        type: number
+      label:
+        type: string
+      low:
+        type: number
+      startTime:
+        type: string
+    type: object
+  priceaction.SRZone:
+    properties:
+      bottom:
+        type: number
+      kind:
+        description: '"support" | "resistance"'
+        type: string
+      lastTouch:
+        type: string
+      price:
+        type: number
+      top:
+        type: number
+      touches:
+        type: integer
+    type: object
+  priceaction.SessionLevels:
+    properties:
+      london:
+        $ref: '#/definitions/priceaction.PriceRangeLevel'
+      newYork:
+        $ref: '#/definitions/priceaction.PriceRangeLevel'
+      pdh:
+        type: number
+      pdl:
+        type: number
+      prevDate:
+        type: string
+    type: object
+  priceaction.StructureEvent:
+    properties:
+      direction:
+        $ref: '#/definitions/priceaction.Direction'
+      index:
+        type: integer
+      price:
+        type: number
+      swingTime:
+        type: string
+      time:
+        type: string
+      type:
+        $ref: '#/definitions/priceaction.StructureType'
+    type: object
+  priceaction.StructureType:
+    enum:
+    - BOS
+    - CHoCH
+    type: string
+    x-enum-varnames:
+    - StructureBOS
+    - StructureCHoCH
+  priceaction.Swing:
+    properties:
+      index:
+        type: integer
+      label:
+        type: string
+      price:
+        type: number
+      time:
+        type: string
+      type:
+        $ref: '#/definitions/priceaction.SwingType'
+    type: object
+  priceaction.SwingType:
+    enum:
+    - high
+    - low
+    type: string
+    x-enum-varnames:
+    - SwingHigh
+    - SwingLow
+  service.AssetMetricsResponse:
+    properties:
+      ath:
+        type: number
+      athChangePercentage:
+        type: number
+      athDate:
+        type: string
+      atl:
+        type: number
+      atlChangePercentage:
+        type: number
+      atlDate:
+        type: string
+      cached:
+        type: boolean
+      circulatingSupply:
+        type: number
+      coinGeckoId:
+        type: string
+      currency:
+        type: string
+      currentPrice:
+        type: number
+      datasetCandleCount:
+        type: integer
+      datasetHigh:
+        type: number
+      datasetLow:
+        type: number
+      fetchedAt:
+        type: string
+      marketCap:
+        type: number
+      marketCapRank:
+        type: integer
+      metricsWarning:
+        type: string
+      source:
+        type: string
+      symbol:
+        $ref: '#/definitions/models.Symbol'
+    type: object
+  service.BacktestRequest:
+    properties:
+      feeBps:
+        type: number
+      lookback:
+        type: integer
+      slippageBps:
+        type: number
+      spreadBps:
+        type: number
+      strategyId:
+        type: string
+      symbol:
+        type: string
+      timeframe:
+        type: string
+      useFundamentalFilter:
+        type: boolean
+    type: object
+  service.BacktestResponse:
+    properties:
+      candleCount:
+        type: integer
+      results:
+        items:
+          $ref: '#/definitions/backtest.Result'
+        type: array
+      symbol:
+        $ref: '#/definitions/models.Symbol'
+      timeframe:
+        type: string
+    type: object
+  service.BacktestRunsResponse:
+    properties:
+      runs:
+        items:
+          $ref: '#/definitions/models.BacktestRun'
+        type: array
+      stats:
+        items:
+          $ref: '#/definitions/models.StrategyStat'
+        type: array
+    type: object
+  service.PriceActionResponse:
+    properties:
+      atr:
+        type: number
+      bias:
+        $ref: '#/definitions/priceaction.Direction'
+      candleCount:
+        type: integer
+      fvgs:
+        items:
+          $ref: '#/definitions/priceaction.FVG'
+        type: array
+      liquidityLevels:
+        items:
+          $ref: '#/definitions/priceaction.LiquidityLevel'
+        type: array
+      lookback:
+        type: integer
+      maxZones:
+        type: integer
+      onlyActive:
+        type: boolean
+      orderBlocks:
+        items:
+          $ref: '#/definitions/priceaction.OrderBlock'
+        type: array
+      sessionLevels:
+        $ref: '#/definitions/priceaction.SessionLevels'
+      srZones:
+        items:
+          $ref: '#/definitions/priceaction.SRZone'
+        type: array
+      structureEvents:
+        items:
+          $ref: '#/definitions/priceaction.StructureEvent'
+        type: array
+      swings:
+        items:
+          $ref: '#/definitions/priceaction.Swing'
+        type: array
+      symbol:
+        $ref: '#/definitions/models.Symbol'
+      timeframe:
+        type: string
+    type: object
+info:
+  contact: {}
+  description: Market history cache, deterministic Price Action analysis, walk-forward
+    backtester, autonomous Paper Trading engine, live SSE streams, and CoinGecko asset
+    metrics.
+  title: Tradebot API
+  version: "1.0"
+paths:
+  /api/backtest:
+    post:
+      consumes:
+      - application/json
+      description: Replays cached candles chronologically with spread, fee, and slippage
+        modeling and persists BacktestRuns & StrategyStats.
+      parameters:
+      - description: Backtest configuration
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/service.BacktestRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/service.BacktestResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Run walk-forward strategy backtest
+      tags:
+      - Backtest
+  /api/backtest/runs:
+    get:
+      description: Returns persisted BacktestRuns and rolling StrategyStats filtered
+        optionally by symbol, timeframe, or strategyId.
+      parameters:
+      - description: Optional symbol filter
+        in: query
+        name: symbol
+        type: string
+      - description: Optional timeframe filter
+        in: query
+        name: timeframe
+        type: string
+      - description: Optional strategyId filter
+        in: query
+        name: strategyId
+        type: string
+      - description: 'Maximum runs to return (default: 50)'
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/service.BacktestRunsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: List saved backtest runs and strategy stats
+      tags:
+      - Backtest
+  /api/bot/kill-switch:
+    post:
+      description: Immediately halts the bot worker, blocks new entries, and closes
+        all open Paper Trading positions.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/engine.KillSwitchResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Trigger emergency kill-switch
+      tags:
+      - Bot
+  /api/bot/predictions:
+    get:
+      description: Returns logged trade predictions (`PENDING`, `WIN`, `LOSS`, `EXPIRED`)
+        with MFE/MAE and ActualR.
+      parameters:
+      - description: Optional symbol filter
+        in: query
+        name: symbol
+        type: string
+      - description: Optional timeframe filter
+        in: query
+        name: timeframe
+        type: string
+      - description: Optional strategyId filter
+        in: query
+        name: strategyId
+        type: string
+      - description: Optional status filter (PENDING|WIN|LOSS|EXPIRED)
+        in: query
+        name: status
+        type: string
+      - description: 'Maximum predictions to return (default: 100)'
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.BotPredictionsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: List prediction journal
+      tags:
+      - Bot
+  /api/bot/start:
+    post:
+      consumes:
+      - application/json
+      description: Starts the background candle-close & live-tick Paper Trading worker
+        with optional symbols, timeframes, and poll interval.
+      parameters:
+      - description: Optional start overrides
+        in: body
+        name: request
+        schema:
+          $ref: '#/definitions/engine.StartOptions'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/engine.Status'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Start autonomous Paper Trading bot
+      tags:
+      - Bot
+  /api/bot/status:
+    get:
+      description: Returns Paper Trading engine status, equity, open positions, active
+        regimes, and recent decisions.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/engine.Status'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Get autonomous bot status
+      tags:
+      - Bot
+  /api/bot/stop:
+    post:
+      description: Stops the background worker without closing open positions.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/engine.Status'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Stop autonomous Paper Trading bot
+      tags:
+      - Bot
+  /api/bot/strategy-stats:
+    get:
+      description: Returns rolling StrategyStats including sample size, win rate,
+        expectancy (R), profit factor, and auto-enable status.
+      parameters:
+      - description: Optional symbol filter
+        in: query
+        name: symbol
+        type: string
+      - description: Optional timeframe filter
+        in: query
+        name: timeframe
+        type: string
+      - description: Optional strategyId filter
+        in: query
+        name: strategyId
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.BotStrategyStatsResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: List strategy experience stats
+      tags:
+      - Bot
+  /api/bot/stream:
+    get:
+      description: Opens a text/event-stream feed emitting PredictionUpdateEvent payloads
+        as predictions are created or resolved.
+      produces:
+      - text/event-stream
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/engine.PredictionUpdateEvent'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Stream real-time bot prediction updates (SSE)
+      tags:
+      - Stream
+  /api/history:
+    get:
+      description: Loads historical OHLCV candles from SQL Server cache first, or
+        downloads from Binance/Yahoo on cache miss or force=true.
+      parameters:
+      - description: Symbol query or exchange pair (e.g. SOLUSDT, solana, GC=F, EURUSD=X)
+        in: query
+        name: symbol
+        required: true
+        type: string
+      - description: 'Candle interval (default: 1d)'
+        in: query
+        name: timeframe
+        type: string
+      - description: Force re-download from upstream market
+        in: query
+        name: force
+        type: boolean
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/models.HistoryResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "502":
+          description: Bad Gateway
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Get or download candle history
+      tags:
+      - Market
+  /api/metrics:
+    get:
+      description: Returns CoinGecko market cap, ATH/ATL, and circulating supply (cached
+        15 minutes) for crypto assets, plus cached dataset High/Low for all symbols
+        including gold and forex.
+      parameters:
+      - description: Symbol query or exchange pair (e.g. SOLUSDT, BTCUSDT, GC=F, EURUSD=X)
+        in: query
+        name: symbol
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/service.AssetMetricsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Asset fundamental metrics & dataset highs/lows
+      tags:
+      - Market
+  /api/price-action:
+    get:
+      description: Runs deterministic Price Action analysis (BOS/CHoCH, FVGs, Order
+        Blocks, S/R, EQH/EQL, PDH/PDL) over cached candles with noise filtering.
+      parameters:
+      - description: Symbol query or exchange pair (e.g. SOLUSDT, GC=F)
+        in: query
+        name: symbol
+        required: true
+        type: string
+      - description: 'Candle interval (default: 1d)'
+        in: query
+        name: timeframe
+        type: string
+      - description: 'Max cached candles to analyze (default: 500, max: 5000)'
+        in: query
+        name: lookback
+        type: integer
+      - description: 'Filter out mitigated FVGs and Order Blocks (default: true)'
+        in: query
+        name: onlyActive
+        type: boolean
+      - description: 'Nearest zones per category (default: 3, max: 50)'
+        in: query
+        name: maxZones
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/service.PriceActionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Analyze Price Action structure & zones
+      tags:
+      - PriceAction
+  /api/search:
+    get:
+      description: Resolves English, Persian, or pair-format queries into suggested
+        crypto, gold, and forex symbols.
+      parameters:
+      - description: Search term (e.g. sol, طلا, EURUSD)
+        in: query
+        name: q
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.SearchResponse'
+      summary: Search trading symbols
+      tags:
+      - Market
+  /api/stream:
+    get:
+      description: Opens a text/event-stream feed emitting LiveCandleEvent JSON messages
+        from Binance WebSocket or Yahoo polling.
+      parameters:
+      - description: Symbol query or exchange pair (e.g. SOLUSDT, GC=F)
+        in: query
+        name: symbol
+        required: true
+        type: string
+      - description: 'Candle interval (default: 1d)'
+        in: query
+        name: timeframe
+        type: string
+      produces:
+      - text/event-stream
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/market.LiveCandleEvent'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Stream live candle ticks and matching prediction events (SSE)
+      tags:
+      - Stream
+  /api/symbols:
+    get:
+      description: Lists symbols and timeframes currently cached in SQL Server.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.CachedSymbolsResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: List cached symbols
+      tags:
+      - Market
+  /api/timeframes:
+    get:
+      description: Returns all canonical candlestick intervals supported for history,
+        Price Action, and streaming.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.TimeframesResponse'
+      summary: List supported timeframes
+      tags:
+      - Market
+  /health:
+    get:
+      description: Returns backend service health status.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.HealthResponse'
+      summary: Health check
+      tags:
+      - System
+swagger: "2.0"

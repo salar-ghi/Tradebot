@@ -11,6 +11,7 @@ import (
 
 	"tradebot/internal/engine"
 	"tradebot/internal/market"
+	"tradebot/internal/models"
 	"tradebot/internal/priceaction"
 	"tradebot/internal/service"
 )
@@ -21,6 +22,34 @@ type API struct {
 	stream  *market.StreamHub
 }
 
+type ErrorResponse struct {
+	Error string `json:"error"`
+}
+
+type HealthResponse struct {
+	Status string `json:"status"`
+}
+
+type TimeframesResponse struct {
+	Timeframes []string `json:"timeframes"`
+}
+
+type SearchResponse struct {
+	Results []models.SearchResult `json:"results"`
+}
+
+type CachedSymbolsResponse struct {
+	Symbols []models.SymbolSummary `json:"symbols"`
+}
+
+type BotPredictionsResponse struct {
+	Predictions []models.Prediction `json:"predictions"`
+}
+
+type BotStrategyStatsResponse struct {
+	Stats []models.StrategyStat `json:"stats"`
+}
+
 func NewAPI(history *service.HistoryService) *API {
 	return &API{history: history}
 }
@@ -29,23 +58,53 @@ func (a *API) SetBot(bot *engine.Engine) {
 	a.bot = bot
 }
 
+// Health godoc
+// @Summary Health check
+// @Description Returns backend service health status.
+// @Tags System
+// @Produce json
+// @Success 200 {object} HealthResponse
+// @Router /health [get]
 func (a *API) Health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, HealthResponse{Status: "ok"})
 }
 
+// Timeframes godoc
+// @Summary List supported timeframes
+// @Description Returns all canonical candlestick intervals supported for history, Price Action, and streaming.
+// @Tags Market
+// @Produce json
+// @Success 200 {object} TimeframesResponse
+// @Router /api/timeframes [get]
 func (a *API) Timeframes(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"timeframes": a.history.Timeframes(),
+	writeJSON(w, http.StatusOK, TimeframesResponse{
+		Timeframes: a.history.Timeframes(),
 	})
 }
 
+// Search godoc
+// @Summary Search trading symbols
+// @Description Resolves English, Persian, or pair-format queries into suggested crypto, gold, and forex symbols.
+// @Tags Market
+// @Produce json
+// @Param q query string false "Search term (e.g. sol, طلا, EURUSD)"
+// @Success 200 {object} SearchResponse
+// @Router /api/search [get]
 func (a *API) Search(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"results": a.history.Search(q),
+	writeJSON(w, http.StatusOK, SearchResponse{
+		Results: a.history.Search(q),
 	})
 }
 
+// CachedSymbols godoc
+// @Summary List cached symbols
+// @Description Lists symbols and timeframes currently cached in SQL Server.
+// @Tags Market
+// @Produce json
+// @Success 200 {object} CachedSymbolsResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/symbols [get]
 func (a *API) CachedSymbols(w http.ResponseWriter, r *http.Request) {
 	items, err := a.history.ListCached(r.Context())
 	if err != nil {
@@ -53,9 +112,22 @@ func (a *API) CachedSymbols(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "database error: failed to load cached symbols")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"symbols": items})
+	writeJSON(w, http.StatusOK, CachedSymbolsResponse{Symbols: items})
 }
 
+// History godoc
+// @Summary Get or download candle history
+// @Description Loads historical OHLCV candles from SQL Server cache first, or downloads from Binance/Yahoo on cache miss or force=true.
+// @Tags Market
+// @Produce json
+// @Param symbol query string true "Symbol query or exchange pair (e.g. SOLUSDT, solana, GC=F, EURUSD=X)"
+// @Param timeframe query string false "Candle interval (default: 1d)"
+// @Param force query boolean false "Force re-download from upstream market"
+// @Success 200 {object} models.HistoryResponse
+// @Failure 400 {object} ErrorResponse
+// @Failure 502 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/history [get]
 func (a *API) History(w http.ResponseWriter, r *http.Request) {
 	symbol := strings.TrimSpace(r.URL.Query().Get("symbol"))
 	if symbol == "" {
@@ -85,6 +157,55 @@ func (a *API) History(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// Metrics godoc
+// @Summary Asset fundamental metrics & dataset highs/lows
+// @Description Returns CoinGecko market cap, ATH/ATL, and circulating supply (cached 15 minutes) for crypto assets, plus cached dataset High/Low for all symbols including gold and forex.
+// @Tags Market
+// @Produce json
+// @Param symbol query string true "Symbol query or exchange pair (e.g. SOLUSDT, BTCUSDT, GC=F, EURUSD=X)"
+// @Success 200 {object} service.AssetMetricsResponse
+// @Failure 400 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/metrics [get]
+func (a *API) Metrics(w http.ResponseWriter, r *http.Request) {
+	symbol := strings.TrimSpace(r.URL.Query().Get("symbol"))
+	if symbol == "" {
+		writeErr(w, http.StatusBadRequest, "symbol is required")
+		return
+	}
+
+	resp, err := a.history.GetAssetMetrics(r.Context(), symbol)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			writeErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, service.ErrUpstream):
+			log.Printf("metrics upstream error symbol=%q: %v", symbol, err)
+			writeErr(w, http.StatusBadGateway, "upstream market error: "+err.Error())
+		default:
+			log.Printf("metrics database error symbol=%q: %v", symbol, err)
+			writeErr(w, http.StatusInternalServerError, "database error: failed to load market metrics")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// PriceAction godoc
+// @Summary Analyze Price Action structure & zones
+// @Description Runs deterministic Price Action analysis (BOS/CHoCH, FVGs, Order Blocks, S/R, EQH/EQL, PDH/PDL) over cached candles with noise filtering.
+// @Tags PriceAction
+// @Produce json
+// @Param symbol query string true "Symbol query or exchange pair (e.g. SOLUSDT, GC=F)"
+// @Param timeframe query string false "Candle interval (default: 1d)"
+// @Param lookback query integer false "Max cached candles to analyze (default: 500, max: 5000)"
+// @Param onlyActive query boolean false "Filter out mitigated FVGs and Order Blocks (default: true)"
+// @Param maxZones query integer false "Nearest zones per category (default: 3, max: 50)"
+// @Success 200 {object} service.PriceActionResponse
+// @Failure 400 {object} ErrorResponse
+// @Failure 404 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/price-action [get]
 func (a *API) PriceAction(w http.ResponseWriter, r *http.Request) {
 	symbol := strings.TrimSpace(r.URL.Query().Get("symbol"))
 	if symbol == "" {
@@ -145,6 +266,18 @@ func (a *API) PriceAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// RunBacktest godoc
+// @Summary Run walk-forward strategy backtest
+// @Description Replays cached candles chronologically with spread, fee, and slippage modeling and persists BacktestRuns & StrategyStats.
+// @Tags Backtest
+// @Accept json
+// @Produce json
+// @Param request body service.BacktestRequest true "Backtest configuration"
+// @Success 200 {object} service.BacktestResponse
+// @Failure 400 {object} ErrorResponse
+// @Failure 404 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/backtest [post]
 func (a *API) RunBacktest(w http.ResponseWriter, r *http.Request) {
 	var req service.BacktestRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -172,6 +305,19 @@ func (a *API) RunBacktest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// BacktestRuns godoc
+// @Summary List saved backtest runs and strategy stats
+// @Description Returns persisted BacktestRuns and rolling StrategyStats filtered optionally by symbol, timeframe, or strategyId.
+// @Tags Backtest
+// @Produce json
+// @Param symbol query string false "Optional symbol filter"
+// @Param timeframe query string false "Optional timeframe filter"
+// @Param strategyId query string false "Optional strategyId filter"
+// @Param limit query integer false "Maximum runs to return (default: 50)"
+// @Success 200 {object} service.BacktestRunsResponse
+// @Failure 400 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /api/backtest/runs [get]
 func (a *API) BacktestRuns(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	symbol := strings.TrimSpace(q.Get("symbol"))
@@ -201,6 +347,15 @@ func (a *API) BacktestRuns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// BotStatus godoc
+// @Summary Get autonomous bot status
+// @Description Returns Paper Trading engine status, equity, open positions, active regimes, and recent decisions.
+// @Tags Bot
+// @Produce json
+// @Success 200 {object} engine.Status
+// @Failure 500 {object} ErrorResponse
+// @Failure 503 {object} ErrorResponse
+// @Router /api/bot/status [get]
 func (a *API) BotStatus(w http.ResponseWriter, r *http.Request) {
 	if a.bot == nil {
 		writeErr(w, http.StatusServiceUnavailable, "bot engine is not initialized")
@@ -215,6 +370,18 @@ func (a *API) BotStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// BotStart godoc
+// @Summary Start autonomous Paper Trading bot
+// @Description Starts the background candle-close & live-tick Paper Trading worker with optional symbols, timeframes, and poll interval.
+// @Tags Bot
+// @Accept json
+// @Produce json
+// @Param request body engine.StartOptions false "Optional start overrides"
+// @Success 200 {object} engine.Status
+// @Failure 400 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Failure 503 {object} ErrorResponse
+// @Router /api/bot/start [post]
 func (a *API) BotStart(w http.ResponseWriter, r *http.Request) {
 	if a.bot == nil {
 		writeErr(w, http.StatusServiceUnavailable, "bot engine is not initialized")
@@ -236,6 +403,15 @@ func (a *API) BotStart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// BotStop godoc
+// @Summary Stop autonomous Paper Trading bot
+// @Description Stops the background worker without closing open positions.
+// @Tags Bot
+// @Produce json
+// @Success 200 {object} engine.Status
+// @Failure 500 {object} ErrorResponse
+// @Failure 503 {object} ErrorResponse
+// @Router /api/bot/stop [post]
 func (a *API) BotStop(w http.ResponseWriter, r *http.Request) {
 	if a.bot == nil {
 		writeErr(w, http.StatusServiceUnavailable, "bot engine is not initialized")
@@ -249,6 +425,15 @@ func (a *API) BotStop(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// BotKillSwitch godoc
+// @Summary Trigger emergency kill-switch
+// @Description Immediately halts the bot worker, blocks new entries, and closes all open Paper Trading positions.
+// @Tags Bot
+// @Produce json
+// @Success 200 {object} engine.KillSwitchResponse
+// @Failure 500 {object} ErrorResponse
+// @Failure 503 {object} ErrorResponse
+// @Router /api/bot/kill-switch [post]
 func (a *API) BotKillSwitch(w http.ResponseWriter, r *http.Request) {
 	if a.bot == nil {
 		writeErr(w, http.StatusServiceUnavailable, "bot engine is not initialized")
@@ -263,6 +448,21 @@ func (a *API) BotKillSwitch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// BotPredictions godoc
+// @Summary List prediction journal
+// @Description Returns logged trade predictions (`PENDING`, `WIN`, `LOSS`, `EXPIRED`) with MFE/MAE and ActualR.
+// @Tags Bot
+// @Produce json
+// @Param symbol query string false "Optional symbol filter"
+// @Param timeframe query string false "Optional timeframe filter"
+// @Param strategyId query string false "Optional strategyId filter"
+// @Param status query string false "Optional status filter (PENDING|WIN|LOSS|EXPIRED)"
+// @Param limit query integer false "Maximum predictions to return (default: 100)"
+// @Success 200 {object} BotPredictionsResponse
+// @Failure 400 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Failure 503 {object} ErrorResponse
+// @Router /api/bot/predictions [get]
 func (a *API) BotPredictions(w http.ResponseWriter, r *http.Request) {
 	if a.bot == nil {
 		writeErr(w, http.StatusServiceUnavailable, "bot engine is not initialized")
@@ -291,9 +491,21 @@ func (a *API) BotPredictions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "database error: failed to load predictions")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"predictions": items})
+	writeJSON(w, http.StatusOK, BotPredictionsResponse{Predictions: items})
 }
 
+// BotStrategyStats godoc
+// @Summary List strategy experience stats
+// @Description Returns rolling StrategyStats including sample size, win rate, expectancy (R), profit factor, and auto-enable status.
+// @Tags Bot
+// @Produce json
+// @Param symbol query string false "Optional symbol filter"
+// @Param timeframe query string false "Optional timeframe filter"
+// @Param strategyId query string false "Optional strategyId filter"
+// @Success 200 {object} BotStrategyStatsResponse
+// @Failure 500 {object} ErrorResponse
+// @Failure 503 {object} ErrorResponse
+// @Router /api/bot/strategy-stats [get]
 func (a *API) BotStrategyStats(w http.ResponseWriter, r *http.Request) {
 	if a.bot == nil {
 		writeErr(w, http.StatusServiceUnavailable, "bot engine is not initialized")
@@ -311,7 +523,7 @@ func (a *API) BotStrategyStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "database error: failed to load strategy stats")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"stats": items})
+	writeJSON(w, http.StatusOK, BotStrategyStatsResponse{Stats: items})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -321,5 +533,5 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	writeJSON(w, status, ErrorResponse{Error: msg})
 }

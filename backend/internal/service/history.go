@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"tradebot/internal/backtest"
 	"tradebot/internal/db"
@@ -69,6 +70,11 @@ type HistoryStore interface {
 	UpsertStrategyStat(ctx context.Context, st models.StrategyStat) (models.StrategyStat, error)
 	ListBacktestRuns(ctx context.Context, symbolID int64, timeframe, strategyID string, limit int) ([]models.BacktestRun, error)
 	ListStrategyStats(ctx context.Context, symbolID int64, timeframe, strategyID string) ([]models.StrategyStat, error)
+	GetDatasetPriceStats(ctx context.Context, symbolID int64) (*models.DatasetPriceStats, error)
+}
+
+type MetricsMarket interface {
+	GetCryptoMetrics(ctx context.Context, exchangePair string) (*market.CoinMetrics, bool, error)
 }
 
 type BinanceMarket interface {
@@ -84,16 +90,22 @@ type HistoryService struct {
 	store   HistoryStore
 	binance BinanceMarket
 	yahoo   YahooMarket
+	metrics MetricsMarket
 }
 
 func NewHistoryService(store *db.Store, binance *market.Client, yahoo *market.YahooClient) *HistoryService {
 	if yahoo == nil {
 		yahoo = market.NewYahooClient()
 	}
+	var metricsCache market.CoinMetricsCache
+	if store != nil {
+		metricsCache = store
+	}
 	return &HistoryService{
 		store:   store,
 		binance: binance,
 		yahoo:   yahoo,
+		metrics: market.NewMetricsClient(metricsCache),
 	}
 }
 
@@ -103,7 +115,12 @@ func NewHistoryServiceWithDeps(store HistoryStore, binance BinanceMarket, yahoo 
 		store:   store,
 		binance: binance,
 		yahoo:   yahoo,
+		metrics: market.NewMetricsClient(nil),
 	}
+}
+
+func (s *HistoryService) SetMetricsClient(mc MetricsMarket) {
+	s.metrics = mc
 }
 
 func (s *HistoryService) GetOrDownload(ctx context.Context, query, timeframe string, forceRefresh bool) (*models.HistoryResponse, error) {
@@ -496,6 +513,100 @@ func (s *HistoryService) ListBacktestRuns(ctx context.Context, symbolQuery, time
 		Runs:  runs,
 		Stats: stats,
 	}, nil
+}
+
+type AssetMetricsResponse struct {
+	Symbol             models.Symbol `json:"symbol"`
+	Currency           string        `json:"currency"`
+	Source             string        `json:"source"`
+	Cached             bool          `json:"cached"`
+	CoinGeckoID        string        `json:"coinGeckoId,omitempty"`
+	CurrentPrice       *float64      `json:"currentPrice,omitempty"`
+	MarketCap          *float64      `json:"marketCap,omitempty"`
+	MarketCapRank      *int          `json:"marketCapRank,omitempty"`
+	CirculatingSupply  *float64      `json:"circulatingSupply,omitempty"`
+	ATH                *float64      `json:"ath,omitempty"`
+	ATHChangePct       *float64      `json:"athChangePercentage,omitempty"`
+	ATHDate            *time.Time    `json:"athDate,omitempty"`
+	ATL                *float64      `json:"atl,omitempty"`
+	ATLChangePct       *float64      `json:"atlChangePercentage,omitempty"`
+	ATLDate            *time.Time    `json:"atlDate,omitempty"`
+	DatasetHigh        *float64      `json:"datasetHigh,omitempty"`
+	DatasetLow         *float64      `json:"datasetLow,omitempty"`
+	DatasetCandleCount int           `json:"datasetCandleCount"`
+	FetchedAt          *time.Time    `json:"fetchedAt,omitempty"`
+	MetricsWarning     string        `json:"metricsWarning,omitempty"`
+}
+
+func (s *HistoryService) GetAssetMetrics(ctx context.Context, query string) (*AssetMetricsResponse, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, newServiceError(ErrInvalidInput, "symbol is required", nil)
+	}
+	res, ok := market.Resolve(trimmed)
+	if !ok {
+		return nil, newServiceError(ErrInvalidInput, fmt.Sprintf("could not resolve symbol %q", trimmed), nil)
+	}
+
+	symModel := models.Symbol{
+		QueryName:    res.QueryName,
+		DisplayName:  res.DisplayName,
+		ExchangePair: res.ExchangePair,
+		AssetClass:   res.AssetClass,
+	}
+	stats := &models.DatasetPriceStats{}
+
+	if sym, err := s.store.FindSymbolByQuery(ctx, res.ExchangePair); err != nil {
+		return nil, newServiceError(ErrDatabase, fmt.Sprintf("find symbol %s", res.ExchangePair), err)
+	} else if sym != nil {
+		symModel = *sym
+		if ds, err := s.store.GetDatasetPriceStats(ctx, sym.ID); err != nil {
+			return nil, newServiceError(ErrDatabase, fmt.Sprintf("dataset stats %s", res.ExchangePair), err)
+		} else if ds != nil {
+			stats = ds
+		}
+	}
+
+	out := &AssetMetricsResponse{
+		Symbol:             symModel,
+		Currency:           "usd",
+		Source:             "candles",
+		CurrentPrice:       stats.LatestClose,
+		DatasetHigh:        stats.High,
+		DatasetLow:         stats.Low,
+		DatasetCandleCount: stats.CandleCount,
+	}
+
+	if res.AssetClass == models.AssetCrypto && s.metrics != nil {
+		cm, fromCache, err := s.metrics.GetCryptoMetrics(ctx, res.ExchangePair)
+		if err != nil {
+			out.MetricsWarning = err.Error()
+		} else if cm != nil {
+			out.CoinGeckoID = cm.CoinGeckoID
+			out.Cached = fromCache
+			out.MarketCap = cm.MarketCap
+			out.MarketCapRank = cm.MarketCapRank
+			out.CirculatingSupply = cm.CirculatingSupply
+			out.ATH = cm.ATH
+			out.ATHChangePct = cm.ATHChangePct
+			out.ATHDate = cm.ATHDate
+			out.ATL = cm.ATL
+			out.ATLChangePct = cm.ATLChangePct
+			out.ATLDate = cm.ATLDate
+			fetched := cm.FetchedAt
+			out.FetchedAt = &fetched
+			if cm.CurrentPrice != nil {
+				out.CurrentPrice = cm.CurrentPrice
+			}
+			if stats.CandleCount > 0 {
+				out.Source = "coingecko+candles"
+			} else {
+				out.Source = "coingecko"
+			}
+		}
+	}
+
+	return out, nil
 }
 
 func dedupeAndSortCandles(in []models.Candle) []models.Candle {

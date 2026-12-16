@@ -158,6 +158,25 @@ func (s *Store) Migrate(ctx context.Context) error {
 			CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_BacktestRuns_CreatedAt DEFAULT SYSUTCDATETIME(),
 			CONSTRAINT FK_BacktestRuns_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id)
 		);`,
+		`IF OBJECT_ID('dbo.CoinMetrics', 'U') IS NULL
+		CREATE TABLE dbo.CoinMetrics (
+			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
+			ExchangePair NVARCHAR(50) NOT NULL,
+			CoinGeckoId NVARCHAR(100) NOT NULL,
+			Currency NVARCHAR(20) NOT NULL,
+			CurrentPrice FLOAT NULL,
+			MarketCap FLOAT NULL,
+			MarketCapRank INT NULL,
+			CirculatingSupply FLOAT NULL,
+			ATH FLOAT NULL,
+			ATHChangePct FLOAT NULL,
+			ATHDate DATETIME2 NULL,
+			ATL FLOAT NULL,
+			ATLChangePct FLOAT NULL,
+			ATLDate DATETIME2 NULL,
+			FetchedAt DATETIME2 NOT NULL,
+			CONSTRAINT UQ_CoinMetrics_ExchangePair UNIQUE (ExchangePair)
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -886,4 +905,205 @@ func (s *Store) GetPaperPnLSummary(ctx context.Context, dayStartUTC time.Time) (
 		sql.Named("dayStart", dayStartUTC.UTC()),
 	).Scan(&totalClosedPnL, &dailyClosedPnL)
 	return totalClosedPnL, dailyClosedPnL, err
+}
+
+func (s *Store) GetDatasetPriceStats(ctx context.Context, symbolID int64) (*models.DatasetPriceStats, error) {
+	var (
+		count int
+		high  sql.NullFloat64
+		low   sql.NullFloat64
+		first sql.NullTime
+		last  sql.NullTime
+	)
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT COUNT(*), MAX(High), MIN(Low), MIN(OpenTime), MAX(OpenTime)
+		FROM dbo.Candles
+		WHERE SymbolId = @sid`,
+		sql.Named("sid", symbolID),
+	).Scan(&count, &high, &low, &first, &last)
+	if err != nil {
+		return nil, err
+	}
+
+	out := &models.DatasetPriceStats{CandleCount: count}
+	if high.Valid {
+		v := high.Float64
+		out.High = &v
+	}
+	if low.Valid {
+		v := low.Float64
+		out.Low = &v
+	}
+	if first.Valid {
+		t := first.Time
+		out.FirstOpenTime = &t
+	}
+	if last.Valid {
+		t := last.Time
+		out.LastOpenTime = &t
+	}
+
+	if count > 0 {
+		var latestClose sql.NullFloat64
+		err := s.DB.QueryRowContext(ctx, `
+			SELECT TOP 1 [Close]
+			FROM dbo.Candles
+			WHERE SymbolId = @sid
+			ORDER BY OpenTime DESC`,
+			sql.Named("sid", symbolID),
+		).Scan(&latestClose)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+		if latestClose.Valid {
+			v := latestClose.Float64
+			out.LatestClose = &v
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) GetCoinMetrics(ctx context.Context, exchangePair string) (*models.CoinMetrics, error) {
+	var (
+		m                                 models.CoinMetrics
+		cp, mc, sup, ath, athPct, atl, atlPct sql.NullFloat64
+		rank                              sql.NullInt64
+		athDate, atlDate                  sql.NullTime
+	)
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT
+			ExchangePair, CoinGeckoId, Currency,
+			CurrentPrice, MarketCap, MarketCapRank, CirculatingSupply,
+			ATH, ATHChangePct, ATHDate,
+			ATL, ATLChangePct, ATLDate,
+			FetchedAt
+		FROM dbo.CoinMetrics
+		WHERE ExchangePair = @pair`,
+		sql.Named("pair", exchangePair),
+	).Scan(
+		&m.ExchangePair, &m.CoinGeckoID, &m.Currency,
+		&cp, &mc, &rank, &sup,
+		&ath, &athPct, &athDate,
+		&atl, &atlPct, &atlDate,
+		&m.FetchedAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cp.Valid {
+		v := cp.Float64
+		m.CurrentPrice = &v
+	}
+	if mc.Valid {
+		v := mc.Float64
+		m.MarketCap = &v
+	}
+	if rank.Valid {
+		v := int(rank.Int64)
+		m.MarketCapRank = &v
+	}
+	if sup.Valid {
+		v := sup.Float64
+		m.CirculatingSupply = &v
+	}
+	if ath.Valid {
+		v := ath.Float64
+		m.ATH = &v
+	}
+	if athPct.Valid {
+		v := athPct.Float64
+		m.ATHChangePct = &v
+	}
+	if athDate.Valid {
+		t := athDate.Time
+		m.ATHDate = &t
+	}
+	if atl.Valid {
+		v := atl.Float64
+		m.ATL = &v
+	}
+	if atlPct.Valid {
+		v := atlPct.Float64
+		m.ATLChangePct = &v
+	}
+	if atlDate.Valid {
+		t := atlDate.Time
+		m.ATLDate = &t
+	}
+	return &m, nil
+}
+
+func (s *Store) UpsertCoinMetrics(ctx context.Context, m models.CoinMetrics) error {
+	toNullFloat := func(p *float64) sql.NullFloat64 {
+		if p == nil {
+			return sql.NullFloat64{}
+		}
+		return sql.NullFloat64{Float64: *p, Valid: true}
+	}
+	toNullInt := func(p *int) sql.NullInt64 {
+		if p == nil {
+			return sql.NullInt64{}
+		}
+		return sql.NullInt64{Int64: int64(*p), Valid: true}
+	}
+	toNullTime := func(p *time.Time) sql.NullTime {
+		if p == nil {
+			return sql.NullTime{}
+		}
+		return sql.NullTime{Time: p.UTC(), Valid: true}
+	}
+
+	_, err := s.DB.ExecContext(ctx, `
+		MERGE dbo.CoinMetrics AS target
+		USING (SELECT @pair AS ExchangePair) AS src
+		ON target.ExchangePair = src.ExchangePair
+		WHEN MATCHED THEN
+			UPDATE SET
+				CoinGeckoId = @cgid,
+				Currency = @cur,
+				CurrentPrice = @cp,
+				MarketCap = @mc,
+				MarketCapRank = @rank,
+				CirculatingSupply = @sup,
+				ATH = @ath,
+				ATHChangePct = @athPct,
+				ATHDate = @athDate,
+				ATL = @atl,
+				ATLChangePct = @atlPct,
+				ATLDate = @atlDate,
+				FetchedAt = @fetched
+		WHEN NOT MATCHED THEN
+			INSERT (
+				ExchangePair, CoinGeckoId, Currency,
+				CurrentPrice, MarketCap, MarketCapRank, CirculatingSupply,
+				ATH, ATHChangePct, ATHDate,
+				ATL, ATLChangePct, ATLDate,
+				FetchedAt
+			)
+			VALUES (
+				@pair, @cgid, @cur,
+				@cp, @mc, @rank, @sup,
+				@ath, @athPct, @athDate,
+				@atl, @atlPct, @atlDate,
+				@fetched
+			);`,
+		sql.Named("pair", m.ExchangePair),
+		sql.Named("cgid", m.CoinGeckoID),
+		sql.Named("cur", m.Currency),
+		sql.Named("cp", toNullFloat(m.CurrentPrice)),
+		sql.Named("mc", toNullFloat(m.MarketCap)),
+		sql.Named("rank", toNullInt(m.MarketCapRank)),
+		sql.Named("sup", toNullFloat(m.CirculatingSupply)),
+		sql.Named("ath", toNullFloat(m.ATH)),
+		sql.Named("athPct", toNullFloat(m.ATHChangePct)),
+		sql.Named("athDate", toNullTime(m.ATHDate)),
+		sql.Named("atl", toNullFloat(m.ATL)),
+		sql.Named("atlPct", toNullFloat(m.ATLChangePct)),
+		sql.Named("atlDate", toNullTime(m.ATLDate)),
+		sql.Named("fetched", m.FetchedAt.UTC()),
+	)
+	return err
 }
