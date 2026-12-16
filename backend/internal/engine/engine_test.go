@@ -448,3 +448,124 @@ func TestEngine_ProcessLiveTickResolvesPredictionAndBroadcasts(t *testing.T) {
 		t.Fatalf("expected 0 open positions after live TP hit, got %d", len(openPos))
 	}
 }
+
+type stubFunding struct {
+	rate float64
+}
+
+func (f stubFunding) FetchFundingRate(_ context.Context, _ string) (float64, error) {
+	return f.rate, nil
+}
+
+func TestEngine_ExpiresAtAfter12CandlesOrStructureBreak(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	sol := models.Symbol{ID: 1, QueryName: "solana", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	store.symbols["SOLUSDT"] = sol
+
+	base := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	exp12 := base.Add(12 * time.Hour)
+	sigBytes, _ := json.Marshal(reasonPayload{SignalTime: base})
+
+	// Case 1: Untriggered setup (entry=95 never reached while price chops at 100..102) expires on 12th bar.
+	p1, err := store.InsertPrediction(ctx, models.Prediction{
+		SymbolID:   1,
+		Timeframe:  "1h",
+		StrategyID: "breakout_retest",
+		Regime:     string(strategy.RegimeTrendingUp),
+		Direction:  "LONG",
+		EntryPrice: 95.0,
+		StopLoss:   90.0,
+		TakeProfit: 105.0,
+		ExpectedRR: 2.0,
+		Confidence: 78.0,
+		ReasonJSON: string(sigBytes),
+		Status:     "PENDING",
+		ExpiresAt:  &exp12,
+	})
+	if err != nil {
+		t.Fatalf("InsertPrediction p1: %v", err)
+	}
+
+	candles := make([]models.Candle, 14)
+	candles[0] = models.Candle{Timeframe: "1h", OpenTime: base, Open: 100, High: 101, Low: 99, Close: 100}
+	for i := 1; i <= 13; i++ {
+		candles[i] = models.Candle{
+			Timeframe: "1h",
+			OpenTime:  base.Add(time.Duration(i) * time.Hour),
+			Open:      100,
+			High:      102,
+			Low:       98,
+			Close:     101,
+		}
+	}
+	store.candles["1:1h"] = candles
+
+	broker := NewPaperBroker(store, 10000.0)
+	eng := NewEngine(store, &memFeed{store: store}, broker, risk.NewManager(risk.DefaultConfig()))
+	eng.nowFn = func() time.Time { return base.Add(13 * time.Hour) }
+
+	if err := eng.gradePendingPredictions(ctx, base.Add(13*time.Hour)); err != nil {
+		t.Fatalf("gradePendingPredictions 12-bar expiry: %v", err)
+	}
+	preds, _ := store.ListPredictions(ctx, 1, "1h", "breakout_retest", "", 5)
+	if len(preds) == 0 || preds[0].ID != p1.ID || preds[0].Status != "EXPIRED" {
+		t.Fatalf("expected p1 auto-expired after 12 untriggered candles, got %+v", preds)
+	}
+
+	// Case 2: Untriggered setup expires immediately when market structure breaks bearish against LONG.
+	base2 := base.Add(48 * time.Hour)
+	exp2 := base2.Add(12 * time.Hour)
+	sig2Bytes, _ := json.Marshal(reasonPayload{SignalTime: base2.Add(10 * time.Hour)})
+	p2, _ := store.InsertPrediction(ctx, models.Prediction{
+		SymbolID:   1,
+		Timeframe:  "1h",
+		StrategyID: "trend_ob_fvg",
+		Regime:     string(strategy.RegimeTrendingUp),
+		Direction:  "LONG",
+		EntryPrice: 104.0,
+		StopLoss:   98.0,
+		TakeProfit: 116.0,
+		ExpectedRR: 2.0,
+		Confidence: 82.0,
+		ReasonJSON: string(sig2Bytes),
+		Status:     "PENDING",
+		ExpiresAt:  &exp2,
+	})
+
+	// Build left=3/right=3 swing low at 105 (index 6) followed by bearish break close below 105 (at index 13).
+	var structCandles []models.Candle
+	for i := 0; i < 16; i++ {
+		o, h, l, c := 110.0, 112.0, 108.0, 111.0
+		if i == 6 {
+			l = 105.0
+			o, h, c = 107, 108, 107
+		}
+		if i == 10 {
+			o, h, l, c = 112, 115, 110, 111 // confirmed swing high / HL setup
+		}
+		if i == 13 {
+			o, h, l, c = 107, 107.5, 102, 103 // closes below 105 (structure break), entry 104 touched only on break or after! Wait keep entry=114 above range so untriggered!
+		}
+		structCandles = append(structCandles, models.Candle{
+			Timeframe: "1h",
+			OpenTime:  base2.Add(time.Duration(i) * time.Hour),
+			Open:      o, High: h, Low: l, Close: c,
+		})
+	}
+	p2EntryHigh := 120.0
+	for i := range store.predictions {
+		if store.predictions[i].ID == p2.ID {
+			store.predictions[i].EntryPrice = p2EntryHigh
+		}
+	}
+	store.candles["1:1h"] = structCandles
+
+	if err := eng.gradePendingPredictions(ctx, base2.Add(16*time.Hour)); err != nil {
+		t.Fatalf("gradePendingPredictions structure break: %v", err)
+	}
+	preds2, _ := store.ListPredictions(ctx, 1, "1h", "trend_ob_fvg", "", 5)
+	if len(preds2) == 0 || preds2[0].ID != p2.ID || preds2[0].Status != "EXPIRED" {
+		t.Fatalf("expected p2 auto-expired on opposite structure break, got %+v", preds2)
+	}
+}

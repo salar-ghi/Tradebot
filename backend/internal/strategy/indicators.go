@@ -266,3 +266,49 @@ func BollingerBands(candles []models.Candle, period int, mult float64) (upper, m
 	}
 	return upper, middle, lower
 }
+
+// VolumeZScore computes the rolling Z-score of candles[idx].Volume against the trailing
+// `period` bars strictly preceding `idx`. Returns hasVolume=false when all inspected bars have zero volume.
+func VolumeZScore(candles []models.Candle, idx, period int) (zScore float64, hasVolume bool) {
+	if idx <= 0 || idx >= len(candles) || period <= 1 {
+		return 0, false
+	}
+	start := idx - period
+	if start < 0 {
+		start = 0
+	}
+	count := idx - start
+	if count < 5 {
+		return 0, false
+	}
+
+	sum := 0.0
+	for i := start; i < idx; i++ {
+		sum += candles[i].Volume
+	}
+	mean := sum / float64(count)
+	if mean <= 0 && candles[idx].Volume <= 0 {
+		return 0, false
+	}
+
+	varSq := 0.0
+	for i := start; i < idx; i++ {
+		diff := candles[i].Volume - mean
+		varSq += diff * diff
+	}
+	sd := math.Sqrt(varSq / float64(count))
+	if sd <= 1e-12 {
+		// Synthetic or flat baseline fallback: treat 10% of mean as unit scale.
+		scale := math.Max(1e-9, mean*0.10)
+		return (candles[idx].Volume - mean) / scale, true
+	}
+	return (candles[idx].Volume - mean) / sd, true
+}
+
+// LatestVolumeZScore returns the rolling Volume Z-score of the latest candle.
+func LatestVolumeZScore(candles []models.Candle, period int) (float64, bool) {
+	if len(candles) == 0 {
+		return 0, false
+	}
+	return VolumeZScore(candles, len(candles)-1, period)
+}

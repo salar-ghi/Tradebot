@@ -39,6 +39,8 @@ type Config struct {
 	SlidingLookback int
 	MaxHoldBars     int
 	Cost            CostModel
+	HTFCandles      []models.Candle
+	FundingRate     *float64
 }
 
 func DefaultConfig(asset models.AssetClass) Config {
@@ -94,6 +96,15 @@ func Run(
 		return ordered[i].OpenTime.Before(ordered[j].OpenTime)
 	})
 
+	orderedHTF := make([]models.Candle, len(cfg.HTFCandles))
+	copy(orderedHTF, cfg.HTFCandles)
+	sort.SliceStable(orderedHTF, func(i, j int) bool {
+		return orderedHTF[i].OpenTime.Before(orderedHTF[j].OpenTime)
+	})
+	htfTF, hasHTFMapping := strategy.HigherTimeframeFor(timeframe)
+	tfDur := strategy.TimeframeDuration(timeframe)
+	htfDur := strategy.TimeframeDuration(htfTF)
+
 	out := Result{
 		Trades: []models.Trade{},
 		Stats:  []models.StrategyStat{},
@@ -144,6 +155,34 @@ func Run(
 		if sig == nil {
 			i++
 			continue
+		}
+
+		// Apply MTF confluence, funding guard, and 0-100 confidence threshold for real strategies
+		// while preserving normalized legacy test strategies (Confidence <= 1.0).
+		if _, knownBuiltIn := strategy.LookupStrategy(strat.ID()); knownBuiltIn {
+			var htfPtr *strategy.HTFContext
+			if hasHTFMapping && len(orderedHTF) > 0 {
+				cutoff := ordered[i].OpenTime.UTC().Add(tfDur)
+				closedHTF := strategy.CompletedHTFCandles(orderedHTF, htfDur, cutoff, 250)
+				if len(closedHTF) >= 10 {
+					ctxVal := strategy.EvaluateHTF(closedHTF, htfTF)
+					htfPtr = &ctxVal
+				}
+			}
+			evalCtx := strategy.EvalContext{
+				Symbol:         symbol,
+				Timeframe:      timeframe,
+				HTF:            htfPtr,
+				FundingRate:    cfg.FundingRate,
+				HasFundingRate: cfg.FundingRate != nil,
+			}
+			if accepted, _ := strategy.ScoreAndValidate(sig, strat, window, pa, regimeRes, evalCtx); !accepted {
+				filteredOut++
+				i++
+				continue
+			}
+		} else if sig.Confidence > 0 && sig.Confidence <= 1.0 {
+			sig.Confidence *= 100.0
 		}
 
 		if filter != nil {

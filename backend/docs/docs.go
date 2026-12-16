@@ -1265,6 +1265,9 @@ const docTemplate = `{
                 "expectedRR": {
                     "type": "number"
                 },
+                "expiresAt": {
+                    "type": "string"
+                },
                 "id": {
                     "type": "integer"
                 },

@@ -249,4 +249,130 @@ func TestStrategies_SyntheticEvaluation(t *testing.T) {
 	if sig3 == nil || sig3.Direction != DirectionLong || sig3.ExpectedRR < 2.0 {
 		t.Fatalf("BreakoutRetestStrategy signal = %+v, want LONG with RR >= 2.0", sig3)
 	}
+
+	// Low volume Z-score (< 1.0) must reject breakout_retest signal.
+	lowVolCandles := make([]models.Candle, 26)
+	for i := 0; i < 25; i++ {
+		vol := 1000.0
+		if i%2 == 0 {
+			vol = 1400.0
+		}
+		lowVolCandles[i] = models.Candle{
+			Timeframe: "1h", OpenTime: base.Add(time.Duration(i) * time.Hour),
+			Open: 103, High: 105, Low: 102, Close: 104, Volume: vol,
+		}
+	}
+	lowVolCandles[22] = models.Candle{
+		Timeframe: "1h", OpenTime: base.Add(22 * time.Hour),
+		Open: 104, High: 108, Low: 103.8, Close: 107.5, Volume: 1250, // below mean+std (Z < 1.0)
+	}
+	lowVolCandles[25] = brCandles[25]
+	if z, hv := VolumeZScore(lowVolCandles, 22, 20); !hv || z >= 1.0 {
+		t.Fatalf("expected lowVol breakout Z < 1.0, got %.2f (hv=%v)", z, hv)
+	}
+	if rejected := brStrat.Evaluate(lowVolCandles, paBR, RegimeTrendingUp); rejected != nil {
+		t.Fatalf("expected breakout_retest rejected on low Volume Z-score, got %+v", rejected)
+	}
+}
+
+func TestMTFConfluenceFundingAndConfidenceScoring(t *testing.T) {
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	htfUp := genTrendCandles(80, 100.0, 1.2, base)
+	for i := range htfUp {
+		htfUp[i].Timeframe = "4h"
+		htfUp[i].OpenTime = base.Add(time.Duration(i) * 4 * time.Hour)
+	}
+	htfCtx := EvaluateHTF(htfUp, "4h")
+	if htfCtx.Bias != priceaction.DirectionBullish {
+		t.Fatalf("HTF Bias = %q, want bullish", htfCtx.Bias)
+	}
+
+	ltfCandles := genTrendCandles(30, 190.0, 0.4, base)
+	ltfCandles[len(ltfCandles)-1].Volume = 3200 // High Volume Z-score
+	regUp := ClassifyRegime(ltfCandles)
+	paUp := priceaction.Analysis{
+		Bias: priceaction.DirectionBullish,
+		ATR:  1.5,
+		OrderBlocks: []priceaction.OrderBlock{
+			{Direction: priceaction.DirectionBullish, Mitigated: false},
+		},
+		FVGs: []priceaction.FVG{
+			{Direction: priceaction.DirectionBullish, Mitigated: false},
+		},
+	}
+
+	sol := models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	sigLong := &CandidateSignal{
+		StrategyID: "trend_ob_fvg",
+		Regime:     RegimeTrendingUp,
+		Direction:  DirectionLong,
+		EntryPrice: 200,
+		StopLoss:   195,
+		TakeProfit: 215,
+		ExpectedRR: 3.0,
+		SignalTime: ltfCandles[len(ltfCandles)-1].OpenTime,
+	}
+
+	neutralFund := 0.0001
+	ok, reason := ScoreAndValidate(sigLong, &TrendOBFVGStrategy{}, ltfCandles, paUp, regUp, EvalContext{
+		Symbol:         sol,
+		Timeframe:      "15m",
+		HTF:            &htfCtx,
+		FundingRate:    &neutralFund,
+		HasFundingRate: true,
+	})
+	if !ok {
+		t.Fatalf("expected aligned MTF LONG to pass, got %s", reason)
+	}
+	if sigLong.Confidence < 85 || sigLong.ConfidenceBreakdown == nil {
+		t.Fatalf("expected high structured confidence >= 85, got %.1f (%+v)", sigLong.Confidence, sigLong.ConfidenceBreakdown)
+	}
+
+	// Excessively positive funding blocks LONG.
+	crowdedFund := 0.0015
+	sigCrowded := *sigLong
+	sigCrowded.Reasons = nil
+	if allowed, _ := ScoreAndValidate(&sigCrowded, &TrendOBFVGStrategy{}, ltfCandles, paUp, regUp, EvalContext{
+		Symbol:         sol,
+		Timeframe:      "15m",
+		HTF:            &htfCtx,
+		FundingRate:    &crowdedFund,
+		HasFundingRate: true,
+	}); allowed {
+		t.Fatalf("expected crowded long funding >= 0.001 to block LONG")
+	}
+
+	// Counter-trend SHORT against bullish 4h HTF is blocked without HTF liquidity sweep...
+	sigShort := &CandidateSignal{
+		StrategyID: "liquidity_sweep_reversal",
+		Regime:     RegimeRanging,
+		Direction:  DirectionShort,
+		EntryPrice: 200,
+		StopLoss:   204,
+		TakeProfit: 190,
+		ExpectedRR: 2.5,
+		SignalTime: ltfCandles[len(ltfCandles)-1].OpenTime,
+	}
+	paShort := priceaction.Analysis{Bias: priceaction.DirectionBearish, ATR: 1.5}
+	if allowed, _ := ScoreAndValidate(sigShort, &LiquiditySweepStrategy{}, ltfCandles, paShort, RegimeResult{Regime: RegimeRanging, ADX: 15}, EvalContext{
+		Symbol:    sol,
+		Timeframe: "15m",
+		HTF:       &htfCtx,
+	}); allowed {
+		t.Fatalf("expected counter-trend SHORT blocked when HTF has no upper sweep")
+	}
+
+	// ...but ALLOWED when HTF swept EQH/PDH liquidity pool and confidence >= 65.
+	htfSwept := htfCtx
+	htfSwept.SweptUpper = true
+	htfSwept.SweepDetail = "HTF_EQH"
+	sigShort2 := *sigShort
+	sigShort2.Reasons = nil
+	if allowed, reason2 := ScoreAndValidate(&sigShort2, &LiquiditySweepStrategy{}, ltfCandles, paShort, RegimeResult{Regime: RegimeRanging, ADX: 15}, EvalContext{
+		Symbol:    sol,
+		Timeframe: "15m",
+		HTF:       &htfSwept,
+	}); !allowed {
+		t.Fatalf("expected counter-trend SHORT allowed after HTF upper sweep, got rejected: %s", reason2)
+	}
 }

@@ -17,16 +17,20 @@ const (
 )
 
 type CandidateSignal struct {
-	StrategyID string         `json:"strategyId"`
-	Regime     Regime         `json:"regime"`
-	Direction  TradeDirection `json:"direction"`
-	EntryPrice float64        `json:"entryPrice"`
-	StopLoss   float64        `json:"stopLoss"`
-	TakeProfit float64        `json:"takeProfit"`
-	ExpectedRR float64        `json:"expectedRR"`
-	Confidence float64        `json:"confidence"`
-	Reasons    []string       `json:"reasons"`
-	SignalTime time.Time      `json:"signalTime"`
+	StrategyID          string               `json:"strategyId"`
+	Regime              Regime               `json:"regime"`
+	Direction           TradeDirection       `json:"direction"`
+	EntryPrice          float64              `json:"entryPrice"`
+	StopLoss            float64              `json:"stopLoss"`
+	TakeProfit          float64              `json:"takeProfit"`
+	ExpectedRR          float64              `json:"expectedRR"`
+	Confidence          float64              `json:"confidence"`
+	ConfidenceBreakdown *ConfidenceBreakdown `json:"confidenceBreakdown,omitempty"`
+	HTFBias             string               `json:"htfBias,omitempty"`
+	VolumeZScore        *float64             `json:"volumeZScore,omitempty"`
+	FundingRate         *float64             `json:"fundingRate,omitempty"`
+	Reasons             []string             `json:"reasons"`
+	SignalTime          time.Time            `json:"signalTime"`
 }
 
 type Strategy interface {
@@ -118,7 +122,7 @@ func (s *TrendOBFVGStrategy) Evaluate(candles []models.Candle, pa priceaction.An
 			StopLoss:   sl,
 			TakeProfit: tp,
 			ExpectedRR: rr,
-			Confidence: 0.72,
+			Confidence: 76.0,
 			Reasons:    []string{"regime=TRENDING_UP", "aligned=bullish_BOS", fmt.Sprintf("pullback=%s", label)},
 			SignalTime: last.OpenTime,
 		}
@@ -160,7 +164,7 @@ func (s *TrendOBFVGStrategy) Evaluate(candles []models.Candle, pa priceaction.An
 		StopLoss:   sl,
 		TakeProfit: tp,
 		ExpectedRR: rr,
-		Confidence: 0.72,
+		Confidence: 76.0,
 		Reasons:    []string{"regime=TRENDING_DOWN", "aligned=bearish_BOS", fmt.Sprintf("pullback=%s", label)},
 		SignalTime: last.OpenTime,
 	}
@@ -223,7 +227,7 @@ func (s *LiquiditySweepStrategy) Evaluate(candles []models.Candle, pa priceactio
 				StopLoss:   sl,
 				TakeProfit: tp,
 				ExpectedRR: rr,
-				Confidence: 0.68,
+				Confidence: 72.0,
 				Reasons:    []string{fmt.Sprintf("swept=%s", lvl.label), "reclaimed_inside_range", "rejection_wick"},
 				SignalTime: last.OpenTime,
 			}
@@ -259,7 +263,7 @@ func (s *LiquiditySweepStrategy) Evaluate(candles []models.Candle, pa priceactio
 				StopLoss:   sl,
 				TakeProfit: tp,
 				ExpectedRR: rr,
-				Confidence: 0.68,
+				Confidence: 72.0,
 				Reasons:    []string{fmt.Sprintf("swept=%s", lvl.label), "reclaimed_inside_range", "rejection_wick"},
 				SignalTime: last.OpenTime,
 			}
@@ -300,8 +304,14 @@ func (s *BreakoutRetestStrategy) Evaluate(candles []models.Candle, pa priceactio
 			continue
 		}
 
-		if !hasVolumeOrBodyExpansion(candles, ev.Index, atr) {
+		bosVolZ, hasVol, okVol := checkBreakoutVolumeZScore(candles, ev.Index, atr)
+		if !okVol {
 			continue
+		}
+		var vzPtr *float64
+		if hasVol {
+			vCopy := bosVolZ
+			vzPtr = &vCopy
 		}
 
 		level := ev.Price
@@ -320,16 +330,17 @@ func (s *BreakoutRetestStrategy) Evaluate(candles []models.Candle, pa priceactio
 				}
 				tp := entry + 2.0*risk
 				return &CandidateSignal{
-					StrategyID: s.ID(),
-					Regime:     regime,
-					Direction:  DirectionLong,
-					EntryPrice: entry,
-					StopLoss:   sl,
-					TakeProfit: tp,
-					ExpectedRR: 2.0,
-					Confidence: 0.70,
-					Reasons:    []string{"confirmed_bullish_BOS", "volume_expansion", "sr_retest"},
-					SignalTime: last.OpenTime,
+					StrategyID:   s.ID(),
+					Regime:       regime,
+					Direction:    DirectionLong,
+					EntryPrice:   entry,
+					StopLoss:     sl,
+					TakeProfit:   tp,
+					ExpectedRR:   2.0,
+					Confidence:   74.0,
+					VolumeZScore: vzPtr,
+					Reasons:      []string{"confirmed_bullish_BOS", "volume_z_confirmed", "sr_retest"},
+					SignalTime:   last.OpenTime,
 				}
 			}
 		} else if ev.Direction == priceaction.DirectionBearish {
@@ -346,16 +357,17 @@ func (s *BreakoutRetestStrategy) Evaluate(candles []models.Candle, pa priceactio
 					continue
 				}
 				return &CandidateSignal{
-					StrategyID: s.ID(),
-					Regime:     regime,
-					Direction:  DirectionShort,
-					EntryPrice: entry,
-					StopLoss:   sl,
-					TakeProfit: tp,
-					ExpectedRR: 2.0,
-					Confidence: 0.70,
-					Reasons:    []string{"confirmed_bearish_BOS", "volume_expansion", "sr_retest"},
-					SignalTime: last.OpenTime,
+					StrategyID:   s.ID(),
+					Regime:       regime,
+					Direction:    DirectionShort,
+					EntryPrice:   entry,
+					StopLoss:     sl,
+					TakeProfit:   tp,
+					ExpectedRR:   2.0,
+					Confidence:   74.0,
+					VolumeZScore: vzPtr,
+					Reasons:      []string{"confirmed_bearish_BOS", "volume_z_confirmed", "sr_retest"},
+					SignalTime:   last.OpenTime,
 				}
 			}
 		}
@@ -557,29 +569,17 @@ func pickOppositeTarget(targets []namedLevel, entry, risk float64, dir TradeDire
 	return best
 }
 
-func hasVolumeOrBodyExpansion(candles []models.Candle, bosIdx int, atr float64) bool {
+func checkBreakoutVolumeZScore(candles []models.Candle, bosIdx int, atr float64) (zScore float64, hasVol bool, ok bool) {
 	if bosIdx <= 0 || bosIdx >= len(candles) {
-		return false
+		return 0, false, false
 	}
-	start := bosIdx - 20
-	if start < 0 {
-		start = 0
+	z, hv := VolumeZScore(candles, bosIdx, 20)
+	if hv {
+		return z, true, z >= 1.0
 	}
-	sumVol := 0.0
-	count := 0
-	for i := start; i < bosIdx; i++ {
-		sumVol += candles[i].Volume
-		count++
-	}
-	if count > 0 {
-		avgVol := sumVol / float64(count)
-		if avgVol > 0 {
-			return candles[bosIdx].Volume >= 1.25*avgVol
-		}
-	}
-	// Fallback for FX/indices where feed reports zero volume: check impulse body size.
+	// Fallback only when volume data is completely absent (e.g., FX/indices zero-volume feeds).
 	body := math.Abs(candles[bosIdx].Close - candles[bosIdx].Open)
-	return atr > 0 && body >= 0.8*atr
+	return 0, false, atr > 0 && body >= 0.8*atr
 }
 
 func nearestSRLevel(zones []priceaction.SRZone, price, atr float64) (float64, bool) {

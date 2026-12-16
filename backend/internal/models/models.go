@@ -81,6 +81,7 @@ type Prediction struct {
 	MFE          *float64   `json:"mfe,omitempty"`
 	MAE          *float64   `json:"mae,omitempty"`
 	CreatedAt    time.Time  `json:"createdAt"`
+	ExpiresAt    *time.Time `json:"expiresAt,omitempty"`
 	ResolvedAt   *time.Time `json:"resolvedAt,omitempty"`
 }
 

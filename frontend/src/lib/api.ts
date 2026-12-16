@@ -183,8 +183,50 @@ export type PredictionItem = {
   mfe?: number;
   mae?: number;
   createdAt: string;
+  expiresAt?: string;
   resolvedAt?: string;
 };
+
+export type ConfidenceBreakdown = {
+  total: number;
+  htfAlignment: number;
+  regimeMatch: number;
+  priceAction: number;
+  volumeAndFunding: number;
+};
+
+export type PredictionAuditDetails = {
+  reasons: string[];
+  signalTime?: string;
+  blockedBy?: string;
+  htfBias?: string;
+  volumeZScore?: number;
+  fundingRate?: number;
+  confidenceBreakdown?: ConfidenceBreakdown;
+};
+
+export function normalizeConfidencePct(raw: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return Math.round(raw <= 1 ? raw * 100 : raw);
+}
+
+export function parsePredictionAudit(reasonJson: string): PredictionAuditDetails {
+  if (!reasonJson) return { reasons: [] };
+  try {
+    const parsed = JSON.parse(reasonJson) as Partial<PredictionAuditDetails>;
+    return {
+      reasons: Array.isArray(parsed.reasons) ? parsed.reasons : [],
+      signalTime: typeof parsed.signalTime === "string" ? parsed.signalTime : undefined,
+      blockedBy: typeof parsed.blockedBy === "string" && parsed.blockedBy.trim() ? parsed.blockedBy : undefined,
+      htfBias: typeof parsed.htfBias === "string" ? parsed.htfBias : undefined,
+      volumeZScore: typeof parsed.volumeZScore === "number" ? parsed.volumeZScore : undefined,
+      fundingRate: typeof parsed.fundingRate === "number" ? parsed.fundingRate : undefined,
+      confidenceBreakdown: parsed.confidenceBreakdown,
+    };
+  } catch {
+    return { reasons: [] };
+  }
+}
 
 export type StrategyStatItem = {
   id: number;
@@ -315,8 +357,12 @@ export function triggerKillSwitch() {
   return postJSON<{ status: BotStatus; closedPositions: number }>("/api/bot/kill-switch", {});
 }
 
-export function fetchBotPredictions(limit = 100) {
-  return getJSON<{ predictions: PredictionItem[] }>(`/api/bot/predictions?limit=${limit}`);
+export function fetchBotPredictions(limit = 100, symbol?: string, timeframe?: string, status?: string) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (symbol) params.set("symbol", symbol);
+  if (timeframe) params.set("timeframe", timeframe);
+  if (status) params.set("status", status);
+  return getJSON<{ predictions: PredictionItem[] }>(`/api/bot/predictions?${params.toString()}`);
 }
 
 export type LiveCandleEvent = {

@@ -94,9 +94,13 @@ func (s *Store) Migrate(ctx context.Context) error {
 			MFE FLOAT NULL,
 			MAE FLOAT NULL,
 			CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_Predictions_CreatedAt DEFAULT SYSUTCDATETIME(),
+			ExpiresAt DATETIME2 NULL,
 			ResolvedAt DATETIME2 NULL,
 			CONSTRAINT FK_Predictions_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id)
 		);`,
+		`IF EXISTS (SELECT 1 FROM sys.tables WHERE name = 'Predictions' AND schema_id = SCHEMA_ID('dbo'))
+		   AND NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Predictions') AND name = 'ExpiresAt')
+		ALTER TABLE dbo.Predictions ADD ExpiresAt DATETIME2 NULL;`,
 		`IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Predictions_Symbol_TF_Strategy' AND object_id = OBJECT_ID('dbo.Predictions'))
 		CREATE INDEX IX_Predictions_Symbol_TF_Strategy ON dbo.Predictions (SymbolId, Timeframe, StrategyId, CreatedAt);`,
 		`IF OBJECT_ID('dbo.Trades', 'U') IS NULL
@@ -458,17 +462,21 @@ func (s *Store) InsertPrediction(ctx context.Context, p models.Prediction) (mode
 	if status == "" {
 		status = "PENDING"
 	}
+	var expAt sql.NullTime
+	if p.ExpiresAt != nil {
+		expAt = sql.NullTime{Time: p.ExpiresAt.UTC(), Valid: true}
+	}
 	err := s.DB.QueryRowContext(ctx, `
 		INSERT INTO dbo.Predictions (
 			SymbolId, Timeframe, StrategyId, Regime, Direction,
 			EntryPrice, StopLoss, TakeProfit, ExpectedRR, Confidence,
-			ReasonJSON, Status, ActualR, MFE, MAE, ResolvedAt
+			ReasonJSON, Status, ActualR, MFE, MAE, ExpiresAt, ResolvedAt
 		)
 		OUTPUT inserted.Id, inserted.CreatedAt
 		VALUES (
 			@sid, @tf, @strat, @reg, @dir,
 			@entry, @sl, @tp, @rr, @conf,
-			@reason, @status, @actualR, @mfe, @mae, @resolvedAt
+			@reason, @status, @actualR, @mfe, @mae, @expiresAt, @resolvedAt
 		);`,
 		sql.Named("sid", p.SymbolID),
 		sql.Named("tf", p.Timeframe),
@@ -485,6 +493,7 @@ func (s *Store) InsertPrediction(ctx context.Context, p models.Prediction) (mode
 		sql.Named("actualR", p.ActualR),
 		sql.Named("mfe", p.MFE),
 		sql.Named("mae", p.MAE),
+		sql.Named("expiresAt", expAt),
 		sql.Named("resolvedAt", p.ResolvedAt),
 	).Scan(&p.ID, &p.CreatedAt)
 	if err != nil {
@@ -729,7 +738,7 @@ func (s *Store) ListPredictions(ctx context.Context, symbolID int64, timeframe, 
 		SELECT TOP (@lim)
 			p.Id, p.SymbolId, s.ExchangePair, p.Timeframe, p.StrategyId, p.Regime, p.Direction,
 			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON,
-			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ResolvedAt
+			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ExpiresAt, p.ResolvedAt
 		FROM dbo.Predictions p
 		INNER JOIN dbo.Symbols s ON s.Id = p.SymbolId
 		WHERE (@sid = 0 OR p.SymbolId = @sid)
@@ -758,7 +767,7 @@ func (s *Store) ListResolvedPredictionsWindow(ctx context.Context, symbolID int6
 		SELECT TOP (@lim)
 			p.Id, p.SymbolId, s.ExchangePair, p.Timeframe, p.StrategyId, p.Regime, p.Direction,
 			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON,
-			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ResolvedAt
+			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ExpiresAt, p.ResolvedAt
 		FROM dbo.Predictions p
 		INNER JOIN dbo.Symbols s ON s.Id = p.SymbolId
 		WHERE p.SymbolId = @sid
@@ -785,11 +794,11 @@ func scanPredictions(rows *sql.Rows) ([]models.Prediction, error) {
 	for rows.Next() {
 		var p models.Prediction
 		var actualR, mfe, mae sql.NullFloat64
-		var resolvedAt sql.NullTime
+		var expiresAt, resolvedAt sql.NullTime
 		if err := rows.Scan(
 			&p.ID, &p.SymbolID, &p.ExchangePair, &p.Timeframe, &p.StrategyID, &p.Regime, &p.Direction,
 			&p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.ExpectedRR, &p.Confidence, &p.ReasonJSON,
-			&p.Status, &actualR, &mfe, &mae, &p.CreatedAt, &resolvedAt,
+			&p.Status, &actualR, &mfe, &mae, &p.CreatedAt, &expiresAt, &resolvedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -804,6 +813,10 @@ func scanPredictions(rows *sql.Rows) ([]models.Prediction, error) {
 		if mae.Valid {
 			v := mae.Float64
 			p.MAE = &v
+		}
+		if expiresAt.Valid {
+			t := expiresAt.Time
+			p.ExpiresAt = &t
 		}
 		if resolvedAt.Valid {
 			t := resolvedAt.Time

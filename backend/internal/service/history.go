@@ -436,6 +436,11 @@ func (s *HistoryService) RunBacktest(ctx context.Context, req BacktestRequest) (
 	}
 
 	cfg := backtest.DefaultConfig(sym.AssetClass)
+	if htfTF, ok := strategy.HigherTimeframeFor(timeframe); ok {
+		if htfCandles, hErr := s.store.GetCandles(ctx, sym.ID, htfTF); hErr == nil && len(htfCandles) > 0 {
+			cfg.HTFCandles = htfCandles
+		}
+	}
 	if req.SpreadBps > 0 {
 		cfg.Cost.SpreadBps = req.SpreadBps
 	}

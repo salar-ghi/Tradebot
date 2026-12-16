@@ -350,6 +350,8 @@ definitions:
         type: string
       expectedRR:
         type: number
+      expiresAt:
+        type: string
       id:
         type: integer
       mae:

@@ -12,6 +12,7 @@ import {
   PanelLeftOpen,
   RefreshCw,
   Search,
+  Target,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -23,15 +24,19 @@ import {
   type PriceActionLayers,
 } from "@/components/candle-chart";
 import {
+  fetchBotPredictions,
   fetchCachedSymbols,
   fetchHistory,
   fetchMetrics,
   fetchPriceAction,
   fetchTimeframes,
+  normalizeConfidencePct,
+  parsePredictionAudit,
   searchSymbols,
   type AssetMetricsResponse,
   type HistoryResponse,
   type LiveCandleEvent,
+  type PredictionItem,
   type PriceActionResponse,
   type SearchResult,
   type SymbolSummary,
@@ -123,6 +128,9 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   const [priceAction, setPriceAction] = useState<PriceActionResponse | null>(null);
   const [showPriceAction, setShowPriceAction] = useState(false);
   const [paLayers, setPaLayers] = useState<PriceActionLayers>(DEFAULT_PA_LAYERS);
+  const [showPrediction, setShowPrediction] = useState(false);
+  const [predictionLoading, setPredictionLoading] = useState(false);
+  const [symbolPredictions, setSymbolPredictions] = useState<PredictionItem[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [chartHeight, setChartHeight] = useState<number>(640);
@@ -137,9 +145,12 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   const searchSeqRef = useRef(0);
   const paSeqRef = useRef(0);
   const metricsSeqRef = useRef(0);
+  const predSeqRef = useRef(0);
   const hasCustomHeightRef = useRef(false);
   const showPriceActionRef = useRef(false);
   showPriceActionRef.current = showPriceAction;
+  const showPredictionRef = useRef(false);
+  showPredictionRef.current = showPrediction;
   const livePriceRef = useRef<number | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -249,6 +260,25 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
     }
   }, []);
 
+  const loadPredictionsForSymbol = useCallback(async (exchangePair: string) => {
+    const seq = ++predSeqRef.current;
+    setPredictionLoading(true);
+    try {
+      const res = await fetchBotPredictions(25, exchangePair);
+      if (predSeqRef.current === seq) {
+        setSymbolPredictions(res.predictions ?? []);
+      }
+    } catch {
+      if (predSeqRef.current === seq) {
+        setSymbolPredictions([]);
+      }
+    } finally {
+      if (predSeqRef.current === seq) {
+        setPredictionLoading(false);
+      }
+    }
+  }, []);
+
   const loadHistory = useCallback(
     async (symbol: string, tf: string, force = false) => {
       skipSearchRef.current = true;
@@ -269,6 +299,11 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
         setQuery(data.symbol.displayName);
         setTimeframe(data.timeframe);
         void loadMetrics(data.symbol.exchangePair);
+        if (showPredictionRef.current) {
+          void loadPredictionsForSymbol(data.symbol.exchangePair);
+        } else {
+          setSymbolPredictions([]);
+        }
         if (showPriceActionRef.current) {
           void runPriceAction(data.symbol.exchangePair, data.timeframe);
         } else {
@@ -281,8 +316,18 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
         setLoading(false);
       }
     },
-    [loadMeta, loadMetrics, runPriceAction]
+    [loadMeta, loadMetrics, loadPredictionsForSymbol, runPriceAction]
   );
+
+  const togglePredictionOverlay = useCallback(async () => {
+    if (!history) return;
+    if (showPrediction) {
+      setShowPrediction(false);
+      return;
+    }
+    setShowPrediction(true);
+    await loadPredictionsForSymbol(history.symbol.exchangePair);
+  }, [history, loadPredictionsForSymbol, showPrediction]);
 
   const togglePriceAction = useCallback(async () => {
     if (!history) return;
@@ -380,6 +425,25 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
     displayCurrentPrice !== null && metrics?.atl != null && metrics.atl > 0
       ? ((displayCurrentPrice - metrics.atl) / metrics.atl) * 100
       : (metrics?.atlChangePercentage ?? null);
+
+  const activePrediction = useMemo(() => {
+    if (!showPrediction || !history || !symbolPredictions.length) return null;
+    const tf = history.timeframe;
+    const withAudit = symbolPredictions.map((p) => ({ p, audit: parsePredictionAudit(p.reasonJson) }));
+    const pick =
+      withAudit.find((x) => x.p.status === "PENDING" && x.p.timeframe === tf && !x.audit.blockedBy) ??
+      withAudit.find((x) => x.p.status === "PENDING" && x.p.timeframe === tf) ??
+      withAudit.find((x) => x.p.status === "PENDING") ??
+      withAudit.find((x) => x.p.timeframe === tf) ??
+      withAudit[0];
+    return pick ?? null;
+  }, [history, showPrediction, symbolPredictions]);
+
+  const handlePredictionEvent = useCallback(() => {
+    if (showPredictionRef.current && history) {
+      void loadPredictionsForSymbol(history.symbol.exchangePair);
+    }
+  }, [history, loadPredictionsForSymbol]);
 
   return (
     <div
@@ -500,6 +564,20 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
             </Button>
             <Button
               type="button"
+              variant={showPrediction ? "default" : "outline"}
+              disabled={loading || predictionLoading || !history}
+              onClick={() => void togglePredictionOverlay()}
+              className="gap-1.5"
+            >
+              {predictionLoading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Target className="h-4 w-4" />
+              )}
+              نمایش پیش‌بینی روی نمودار
+            </Button>
+            <Button
+              type="button"
               variant="outline"
               onClick={() => setSidebarOpen((v) => !v)}
               title={sidebarOpen ? "بستن ستون نمادهای کش‌شده" : "نمایش ستون نمادهای کش‌شده"}
@@ -604,23 +682,42 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   {isFullscreen && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={showPriceAction ? "default" : "outline"}
-                      disabled={loading || paLoading}
-                      onClick={() => void togglePriceAction()}
-                      className={`gap-1.5 ${
-                        !showPriceAction ? "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800" : ""
-                      }`}
-                    >
-                      {paLoading ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Activity className="h-3.5 w-3.5" />
-                      )}
-                      پرایس اکشن
-                    </Button>
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={showPriceAction ? "default" : "outline"}
+                        disabled={loading || paLoading}
+                        onClick={() => void togglePriceAction()}
+                        className={`gap-1.5 ${
+                          !showPriceAction ? "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800" : ""
+                        }`}
+                      >
+                        {paLoading ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Activity className="h-3.5 w-3.5" />
+                        )}
+                        پرایس اکشن
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={showPrediction ? "default" : "outline"}
+                        disabled={loading || predictionLoading}
+                        onClick={() => void togglePredictionOverlay()}
+                        className={`gap-1.5 ${
+                          !showPrediction ? "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800" : ""
+                        }`}
+                      >
+                        {predictionLoading ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Target className="h-3.5 w-3.5" />
+                        )}
+                        نمایش پیش‌بینی روی نمودار
+                      </Button>
+                    </>
                   )}
                   <Button
                     type="button"
@@ -807,6 +904,71 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
                 </div>
               )}
 
+              {showPrediction && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                    isFullscreen
+                      ? "border-sky-500/30 bg-slate-900/95 text-slate-200"
+                      : "border-sky-200 bg-sky-50/70 text-slate-800"
+                  }`}
+                >
+                  {activePrediction ? (
+                    <>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge
+                          variant={activePrediction.p.direction === "LONG" ? "success" : "outline"}
+                          className={
+                            activePrediction.p.direction === "SHORT"
+                              ? "border-rose-300 bg-rose-100 text-rose-800"
+                              : undefined
+                          }
+                        >
+                          {activePrediction.p.direction} · {activePrediction.p.timeframe}
+                        </Badge>
+                        <Badge variant="info" dir="ltr">
+                          اعتماد: {normalizeConfidencePct(activePrediction.p.confidence)}% | R:R 1:
+                          {activePrediction.p.expectedRR.toFixed(1)}
+                        </Badge>
+                        {activePrediction.audit.blockedBy ? (
+                          <Badge className="border-amber-300 bg-amber-100 text-amber-900">
+                            رد شده توسط ربات: {activePrediction.audit.blockedBy}
+                          </Badge>
+                        ) : (
+                          <Badge variant="success">
+                            ثبت / ورود ربات ({activePrediction.p.status})
+                          </Badge>
+                        )}
+                        {activePrediction.audit.confidenceBreakdown && (
+                          <span dir="ltr" className="font-mono text-[11px] opacity-80">
+                            HTF:{activePrediction.audit.confidenceBreakdown.htfAlignment}/30 ·
+                            Regime:{activePrediction.audit.confidenceBreakdown.regimeMatch}/25 ·
+                            PA:{activePrediction.audit.confidenceBreakdown.priceAction}/25 ·
+                            Vol/Fund:{activePrediction.audit.confidenceBreakdown.volumeAndFunding}/20
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]" dir="ltr">
+                        <span className="text-sky-600 dark:text-sky-300">
+                          Entry: {formatPrice(activePrediction.p.entryPrice)}
+                        </span>
+                        <span className="text-rose-600 dark:text-rose-400">
+                          SL: {formatPrice(activePrediction.p.stopLoss)}
+                        </span>
+                        <span className="text-emerald-600 dark:text-emerald-400">
+                          TP: {formatPrice(activePrediction.p.takeProfit)}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <span className="text-xs opacity-80">
+                      {predictionLoading
+                        ? "در حال دریافت پیش‌بینی‌های فعال ربات..."
+                        : "هنوز پیش‌بینی یا سیگنالی برای این نماد در ژورنال ربات ثبت نشده است."}
+                    </span>
+                  )}
+                </div>
+              )}
+
               <div dir="ltr" className={isFullscreen ? "flex min-h-0 flex-1 w-full" : "w-full"}>
                 <CandleChart
                   candles={history.candles}
@@ -816,11 +978,14 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
                   priceAction={priceAction}
                   showPriceAction={showPriceAction}
                   layers={paLayers}
+                  activePrediction={activePrediction?.p ?? null}
+                  showPrediction={showPrediction}
                   isFullscreen={isFullscreen}
                   height={chartHeight}
                   onHeightChange={handleHeightChange}
                   onResetHeight={handleResetHeight}
                   onLiveTick={handleLiveTick}
+                  onPredictionEvent={handlePredictionEvent}
                   onStreamStatusChange={setLiveConnected}
                 />
               </div>

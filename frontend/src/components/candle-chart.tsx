@@ -20,7 +20,15 @@ import {
   type Time,
 } from "lightweight-charts";
 
-import { streamURL, type Candle, type LiveCandleEvent, type PriceActionResponse, type SRZone } from "@/lib/api";
+import {
+  normalizeConfidencePct,
+  streamURL,
+  type Candle,
+  type LiveCandleEvent,
+  type PredictionItem,
+  type PriceActionResponse,
+  type SRZone,
+} from "@/lib/api";
 import { ZonesPrimitive, type ZoneRenderItem } from "@/components/zones-primitive";
 
 export type PriceActionLayers = {
@@ -45,11 +53,14 @@ type Props = {
   priceAction?: PriceActionResponse | null;
   showPriceAction?: boolean;
   layers?: PriceActionLayers;
+  activePrediction?: PredictionItem | null;
+  showPrediction?: boolean;
   isFullscreen?: boolean;
   height?: number;
   onHeightChange?: (height: number) => void;
   onResetHeight?: () => void;
   onLiveTick?: (tick: LiveCandleEvent) => void;
+  onPredictionEvent?: (ev: { event: string; prediction: PredictionItem }) => void;
   onStreamStatusChange?: (connected: boolean) => void;
 };
 
@@ -106,11 +117,14 @@ export function CandleChart({
   priceAction = null,
   showPriceAction = false,
   layers = DEFAULT_PA_LAYERS,
+  activePrediction = null,
+  showPrediction = false,
   isFullscreen = false,
   height = 640,
   onHeightChange,
   onResetHeight,
   onLiveTick,
+  onPredictionEvent,
   onStreamStatusChange,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -120,6 +134,7 @@ export function CandleChart({
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const zonesPrimitiveRef = useRef<ZonesPrimitive | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
+  const predictionLinesRef = useRef<IPriceLine[]>([]);
   const sortedTimesRef = useRef<number[]>([]);
   const candleBoundsDataRef = useRef<Array<{ low: number; high: number }>>([]);
   const lastBarTimeRef = useRef<number | null>(null);
@@ -127,6 +142,8 @@ export function CandleChart({
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onLiveTickRef = useRef(onLiveTick);
   onLiveTickRef.current = onLiveTick;
+  const onPredictionEventRef = useRef(onPredictionEvent);
+  onPredictionEventRef.current = onPredictionEvent;
   const onStreamStatusRef = useRef(onStreamStatusChange);
   onStreamStatusRef.current = onStreamStatusChange;
   const overlayStateRef = useRef({ priceAction, showPriceAction, layers });
@@ -179,6 +196,10 @@ export function CandleChart({
         candleSeries.removePriceLine(line);
       }
       priceLinesRef.current = [];
+      for (const line of predictionLinesRef.current) {
+        candleSeries.removePriceLine(line);
+      }
+      predictionLinesRef.current = [];
       lastPDKeyRef.current = "off";
       return;
     }
@@ -338,6 +359,10 @@ export function CandleChart({
         candleSeries.removePriceLine(line);
       }
       priceLinesRef.current = [];
+      for (const line of predictionLinesRef.current) {
+        candleSeries.removePriceLine(line);
+      }
+      predictionLinesRef.current = [];
       candleSeries.detachPrimitive(zonesPrimitive);
       markersPlugin.detach();
       chart.remove();
@@ -477,7 +502,18 @@ export function CandleChart({
       onLiveTickRef.current?.(tick);
     };
 
+    const handlePredictionEvent = (event: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(event.data) as { event: string; prediction: PredictionItem };
+        onPredictionEventRef.current?.(parsed);
+      } catch {
+        // Ignore malformed SSE prediction payloads.
+      }
+    };
+    es.addEventListener("prediction", handlePredictionEvent as EventListener);
+
     return () => {
+      es.removeEventListener("prediction", handlePredictionEvent as EventListener);
       es.close();
       setLiveConnected(false);
       onStreamStatusRef.current?.(false);
@@ -569,6 +605,63 @@ export function CandleChart({
   }, [candles, priceAction, showPriceAction, layers]);
 
   useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+
+    for (const line of predictionLinesRef.current) {
+      candleSeries.removePriceLine(line);
+    }
+    predictionLinesRef.current = [];
+
+    if (!showPrediction || !activePrediction || !candles.length) {
+      return;
+    }
+
+    const confPct = normalizeConfidencePct(activePrediction.confidence);
+    const rrStr = activePrediction.expectedRR > 0 ? activePrediction.expectedRR.toFixed(1) : "0";
+    const entryTitle = `ورود · اعتماد: ${confPct}% | R:R 1:${rrStr}`;
+
+    const created: IPriceLine[] = [];
+    if (Number.isFinite(activePrediction.entryPrice) && activePrediction.entryPrice > 0) {
+      created.push(
+        candleSeries.createPriceLine({
+          price: activePrediction.entryPrice,
+          color: "#38bdf8",
+          lineWidth: 2,
+          lineStyle: LineStyle.Solid,
+          axisLabelVisible: true,
+          title: entryTitle,
+        })
+      );
+    }
+    if (Number.isFinite(activePrediction.stopLoss) && activePrediction.stopLoss > 0) {
+      created.push(
+        candleSeries.createPriceLine({
+          price: activePrediction.stopLoss,
+          color: "#ef4444",
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: "حد ضرر (SL)",
+        })
+      );
+    }
+    if (Number.isFinite(activePrediction.takeProfit) && activePrediction.takeProfit > 0) {
+      created.push(
+        candleSeries.createPriceLine({
+          price: activePrediction.takeProfit,
+          color: "#10b981",
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: "حد سود (TP)",
+        })
+      );
+    }
+    predictionLinesRef.current = created;
+  }, [candles, activePrediction, showPrediction]);
+
+  useEffect(() => {
     if (!containerRef.current || !chartRef.current) return;
     const el = containerRef.current;
     const raf = window.requestAnimationFrame(() => {
@@ -639,6 +732,27 @@ export function CandleChart({
               <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
             </span>
             زنده (Live)
+          </div>
+        )}
+
+        {showPrediction && activePrediction && (
+          <div
+            dir="rtl"
+            className="pointer-events-none absolute left-4 top-10 z-10 inline-flex items-center gap-2 rounded-lg border border-sky-500/40 bg-slate-900/85 px-2.5 py-1 text-[11px] font-medium text-sky-200 backdrop-blur"
+          >
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                activePrediction.direction === "LONG"
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : "bg-rose-500/20 text-rose-300"
+              }`}
+            >
+              {activePrediction.direction}
+            </span>
+            <span dir="ltr" className="font-mono">
+              اعتماد: {normalizeConfidencePct(activePrediction.confidence)}% | R:R 1:
+              {activePrediction.expectedRR.toFixed(1)}
+            </span>
           </div>
         )}
 

@@ -24,6 +24,7 @@ const (
 	AutoDisableMinSamples    = 20
 	AutoDisableMinExpectancy = 0.15
 	MaxPredictionHoldBars    = 72
+	MaxPendingSetupCandles   = 12
 	MaxDecisionLogs          = 30
 )
 
@@ -100,9 +101,17 @@ type excursionState struct {
 }
 
 type reasonPayload struct {
-	Reasons    []string  `json:"reasons"`
-	SignalTime time.Time `json:"signalTime"`
-	BlockedBy  string    `json:"blockedBy,omitempty"`
+	Reasons             []string                      `json:"reasons"`
+	SignalTime          time.Time                     `json:"signalTime"`
+	BlockedBy           string                        `json:"blockedBy,omitempty"`
+	HTFBias             string                        `json:"htfBias,omitempty"`
+	VolumeZScore        *float64                      `json:"volumeZScore,omitempty"`
+	FundingRate         *float64                      `json:"fundingRate,omitempty"`
+	ConfidenceBreakdown *strategy.ConfidenceBreakdown `json:"confidenceBreakdown,omitempty"`
+}
+
+type FundingProvider interface {
+	FetchFundingRate(ctx context.Context, exchangePair string) (float64, error)
 }
 
 type Engine struct {
@@ -111,6 +120,7 @@ type Engine struct {
 	broker    *PaperBroker
 	riskMgr   *risk.Manager
 	streamHub *market.StreamHub
+	funding   FundingProvider
 	nowFn     func() time.Time
 
 	mu                 sync.Mutex
@@ -148,6 +158,7 @@ func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, risk
 		feed:              feed,
 		broker:            broker,
 		riskMgr:           riskMgr,
+		funding:           market.NewFundingClient(),
 		nowFn:             func() time.Time { return time.Now().UTC() },
 		watchedSymbols:    append([]string(nil), DefaultWatchSymbols...),
 		watchedTimeframes: append([]string(nil), DefaultWatchTimeframes...),
@@ -159,6 +170,12 @@ func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, risk
 		pendingExcursions: make(map[int64]excursionState),
 		predSubscribers:   make(map[uint64]chan PredictionUpdateEvent),
 	}
+}
+
+func (e *Engine) SetFundingClient(fp FundingProvider) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.funding = fp
 }
 
 // AttachStreamHub wires a live StreamHub so every live market tick immediately feeds
@@ -509,6 +526,28 @@ func (e *Engine) RunTick(ctx context.Context) error {
 		}
 	}
 
+	// Ensure supervisory higher timeframes (4h for 15m, 1d for 1h) are loaded for MTF confluence.
+	htfByKey := make(map[string][]models.Candle)
+	for k, hist := range datasets {
+		htfByKey[k] = hist.Candles
+	}
+	for _, hist := range datasets {
+		htfTF, reqMTF := strategy.HigherTimeframeFor(hist.Timeframe)
+		if !reqMTF {
+			continue
+		}
+		htfKey := hist.Symbol.ExchangePair + ":" + htfTF
+		if _, ok := htfByKey[htfKey]; ok {
+			continue
+		}
+		needsHTFRefresh := e.needsCandleRefresh(ctx, hist.Symbol.ExchangePair, htfTF, now)
+		if htfHist, hErr := e.feed.GetOrDownload(ctx, hist.Symbol.ExchangePair, htfTF, needsHTFRefresh); hErr == nil && htfHist != nil {
+			htfByKey[htfKey] = htfHist.Candles
+		} else if htfCandles, cErr := e.store.GetCandles(ctx, hist.Symbol.ID, htfTF); cErr == nil && len(htfCandles) > 0 {
+			htfByKey[htfKey] = htfCandles
+		}
+	}
+
 	// Ensure BTCUSDT candles are available for crypto macro alignment even if not in custom watchlist.
 	for _, tf := range timeframes {
 		if _, ok := btcByTF[tf]; !ok {
@@ -531,7 +570,11 @@ func (e *Engine) RunTick(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := e.evaluateDataset(ctx, hist.Symbol, hist.Timeframe, hist.Candles, btcByTF[hist.Timeframe], events, now); err != nil {
+		var htfCandles []models.Candle
+		if htfTF, ok := strategy.HigherTimeframeFor(hist.Timeframe); ok {
+			htfCandles = htfByKey[hist.Symbol.ExchangePair+":"+htfTF]
+		}
+		if err := e.evaluateDataset(ctx, hist.Symbol, hist.Timeframe, hist.Candles, htfCandles, btcByTF[hist.Timeframe], events, now); err != nil {
 			tickErrs = append(tickErrs, fmt.Sprintf("evaluate %s %s: %v", hist.Symbol.ExchangePair, hist.Timeframe, err))
 		}
 	}
@@ -567,6 +610,7 @@ func (e *Engine) evaluateDataset(
 	sym models.Symbol,
 	tf string,
 	candles []models.Candle,
+	htfCandles []models.Candle,
 	btcCandles []models.Candle,
 	events []strategy.EconomicEvent,
 	now time.Time,
@@ -585,6 +629,7 @@ func (e *Engine) evaluateDataset(
 
 	e.mu.Lock()
 	prevBar, seen := e.lastEvaluatedBar[key]
+	fundingClient := e.funding
 	e.mu.Unlock()
 	if seen && !signalBar.OpenTime.After(prevBar) {
 		return nil
@@ -599,12 +644,31 @@ func (e *Engine) evaluateDataset(
 	regRes := strategy.ClassifyRegime(window)
 	pa := priceaction.AnalyzeDefault(window, tf)
 
+	var htfCtx *strategy.HTFContext
+	if htfTF, ok := strategy.HigherTimeframeFor(tf); ok && len(htfCandles) > 0 {
+		closedHTF := strategy.CompletedHTFCandles(htfCandles, strategy.TimeframeDuration(htfTF), signalBar.OpenTime.UTC().Add(dur), 250)
+		if len(closedHTF) >= 10 {
+			evaluated := strategy.EvaluateHTF(closedHTF, htfTF)
+			htfCtx = &evaluated
+		}
+	}
+
+	var fundingPtr *float64
+	hasFunding := false
+	filter := strategy.NewMacroFundamentalFilter(events, btcCandles)
+	if sym.AssetClass == models.AssetCrypto && fundingClient != nil {
+		if rate, fErr := fundingClient.FetchFundingRate(ctx, sym.ExchangePair); fErr == nil {
+			fundingPtr = &rate
+			hasFunding = true
+			filter.MaxFundingRate = strategy.MaxCrowdedLongFunding
+			filter.FundingRates[strings.ToUpper(sym.ExchangePair)] = rate
+		}
+	}
+
 	e.mu.Lock()
 	e.activeRegimes[key] = string(regRes.Regime)
 	e.lastEvaluatedBar[key] = signalBar.OpenTime
 	e.mu.Unlock()
-
-	filter := strategy.NewMacroFundamentalFilter(events, btcCandles)
 
 	for _, st := range strategy.AllStrategies() {
 		if !strategy.RegimeAllowed(st, regRes.Regime) {
@@ -624,9 +688,23 @@ func (e *Engine) evaluateDataset(
 
 		blockedBy := ""
 
-		// 1. Fundamental filter check.
-		if allowed, reason := filter.AllowSignal(ctx, sym, sig.Direction, now); !allowed {
-			blockedBy = "fundamental: " + reason
+		// 1. MTF confluence, Funding Rate & Structured 0-100 Confidence Gate (>= 65).
+		evalCtx := strategy.EvalContext{
+			Symbol:         sym,
+			Timeframe:      tf,
+			HTF:            htfCtx,
+			FundingRate:    fundingPtr,
+			HasFundingRate: hasFunding,
+		}
+		if accepted, scoreReason := strategy.ScoreAndValidate(sig, st, window, pa, regRes, evalCtx); !accepted {
+			blockedBy = scoreReason
+		}
+
+		// 2. Macro Fundamental Filter Check.
+		if blockedBy == "" {
+			if allowed, reason := filter.AllowSignal(ctx, sym, sig.Direction, now); !allowed {
+				blockedBy = "fundamental: " + reason
+			}
 		}
 
 		// 2. Experience / Self-Correction Auto-Disable Gate.
@@ -684,11 +762,16 @@ func (e *Engine) evaluateDataset(
 		}
 
 		reasonBytes, _ := json.Marshal(reasonPayload{
-			Reasons:    sig.Reasons,
-			SignalTime: sig.SignalTime.UTC(),
-			BlockedBy:  blockedBy,
+			Reasons:             sig.Reasons,
+			SignalTime:          sig.SignalTime.UTC(),
+			BlockedBy:           blockedBy,
+			HTFBias:             sig.HTFBias,
+			VolumeZScore:        sig.VolumeZScore,
+			FundingRate:         sig.FundingRate,
+			ConfidenceBreakdown: sig.ConfidenceBreakdown,
 		})
 
+		expAt := sig.SignalTime.UTC().Add(time.Duration(MaxPendingSetupCandles) * dur)
 		pred, err := e.store.InsertPrediction(ctx, models.Prediction{
 			SymbolID:   sym.ID,
 			Timeframe:  tf,
@@ -702,6 +785,7 @@ func (e *Engine) evaluateDataset(
 			Confidence: sig.Confidence,
 			ReasonJSON: string(reasonBytes),
 			Status:     "PENDING",
+			ExpiresAt:  &expAt,
 		})
 		if err != nil {
 			return err
@@ -772,6 +856,7 @@ func (e *Engine) gradePendingPredictions(ctx context.Context, now time.Time) err
 	}
 
 	candleCache := make(map[string][]models.Candle)
+	paCache := make(map[string]priceaction.Analysis)
 	type statKey struct {
 		symbolID   int64
 		timeframe  string
@@ -791,11 +876,38 @@ func (e *Engine) gradePendingPredictions(ctx context.Context, now time.Time) err
 			candles = loaded
 			candleCache[ck] = candles
 		}
+
+		sigTime := parseSignalTime(p)
+		_, hasPos := posByPred[p.ID]
 		if len(candles) == 0 {
+			if !hasPos && p.ExpiresAt != nil && !now.Before(*p.ExpiresAt) {
+				if err := e.store.ResolvePrediction(ctx, p.ID, "EXPIRED", 0, 0, 0, now); err != nil {
+					return err
+				}
+				p.Status = "EXPIRED"
+				z := 0.0
+				p.ActualR = &z
+				tRes := now
+				p.ResolvedAt = &tRes
+				e.mu.Lock()
+				e.pendingDirty = true
+				delete(e.pendingExcursions, p.ID)
+				e.mu.Unlock()
+				e.broadcastPrediction(PredictionUpdateEvent{Event: "RESOLVED", Prediction: p})
+			}
 			continue
 		}
 
-		sigTime := parseSignalTime(p)
+		paAnalysis, hasPA := paCache[ck]
+		if !hasPA && !hasPos {
+			winStart := len(candles) - 500
+			if winStart < 0 {
+				winStart = 0
+			}
+			paAnalysis = priceaction.AnalyzeDefault(candles[winStart:], p.Timeframe)
+			paCache[ck] = paAnalysis
+		}
+
 		riskDist := math.Abs(p.EntryPrice - p.StopLoss)
 		if riskDist <= 0 {
 			continue
@@ -809,12 +921,30 @@ func (e *Engine) gradePendingPredictions(ctx context.Context, now time.Time) err
 			mfe, mae    float64
 			barsElapsed int
 		)
+		triggered := hasPos
 
 		for _, c := range candles {
 			if !c.OpenTime.After(sigTime) {
 				continue
 			}
 			barsElapsed++
+
+			if !triggered {
+				if hasOppositeStructureBreak(paAnalysis, p.Direction, sigTime, c.OpenTime) {
+					resolved, status, exitPrice, resolvedAt = true, "EXPIRED", p.EntryPrice, c.OpenTime.UTC()
+					break
+				}
+				if c.Low <= p.EntryPrice && p.EntryPrice <= c.High {
+					triggered = true
+				} else {
+					if barsElapsed >= MaxPendingSetupCandles || (p.ExpiresAt != nil && !c.OpenTime.Before(*p.ExpiresAt)) {
+						resolved, status, exitPrice, resolvedAt = true, "EXPIRED", p.EntryPrice, c.OpenTime.UTC()
+						break
+					}
+					continue
+				}
+			}
+
 			if p.Direction == "LONG" {
 				if fav := (c.High - p.EntryPrice) / riskDist; fav > mfe {
 					mfe = fav
@@ -852,6 +982,10 @@ func (e *Engine) gradePendingPredictions(ctx context.Context, now time.Time) err
 				resolved, status, exitPrice, resolvedAt = true, "EXPIRED", c.Close, c.OpenTime.UTC()
 				break
 			}
+		}
+
+		if !resolved && !triggered && p.ExpiresAt != nil && !now.Before(*p.ExpiresAt) {
+			resolved, status, exitPrice, resolvedAt = true, "EXPIRED", p.EntryPrice, now
 		}
 
 		if !resolved {
@@ -1140,6 +1274,9 @@ func (e *Engine) recalculateStrategyStat(ctx context.Context, symbolID int64, ti
 	)
 
 	for _, p := range preds {
+		if p.Status == "EXPIRED" && (p.ActualR == nil || *p.ActualR == 0) {
+			continue
+		}
 		r := 0.0
 		if p.ActualR != nil {
 			r = *p.ActualR
@@ -1160,7 +1297,10 @@ func (e *Engine) recalculateStrategyStat(ctx context.Context, symbolID int64, ti
 		}
 	}
 
-	n := len(preds)
+	n := wins + losses
+	if n == 0 {
+		return nil
+	}
 	pWin := float64(wins) / float64(n)
 	pLoss := float64(losses) / float64(n)
 	avgWinR := 0.0
@@ -1254,28 +1394,20 @@ func parseSignalTime(p models.Prediction) time.Time {
 }
 
 func timeframeDuration(tf string) time.Duration {
-	switch tf {
-	case "1m":
-		return time.Minute
-	case "5m":
-		return 5 * time.Minute
-	case "15m":
-		return 15 * time.Minute
-	case "30m":
-		return 30 * time.Minute
-	case "1h":
-		return time.Hour
-	case "4h":
-		return 4 * time.Hour
-	case "1d":
-		return 24 * time.Hour
-	case "1w":
-		return 7 * 24 * time.Hour
-	case "1mo":
-		return 30 * 24 * time.Hour
-	default:
-		return time.Hour
+	return strategy.TimeframeDuration(tf)
+}
+
+func hasOppositeStructureBreak(pa priceaction.Analysis, direction string, sigTime, barTime time.Time) bool {
+	opp := priceaction.DirectionBearish
+	if strings.EqualFold(direction, "SHORT") {
+		opp = priceaction.DirectionBullish
 	}
+	for _, ev := range pa.StructureEvents {
+		if ev.Direction == opp && ev.Time.After(sigTime) && !ev.Time.After(barTime) {
+			return true
+		}
+	}
+	return false
 }
 
 func loadEconomicEventsFromEnv() []strategy.EconomicEvent {
