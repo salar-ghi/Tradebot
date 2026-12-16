@@ -309,3 +309,59 @@ func TestGetOrDownload_ErrorKinds(t *testing.T) {
 		t.Fatalf("db err = %v, want ErrDatabase", err)
 	}
 }
+
+type fakeFunding struct {
+	rate float64
+	hits int
+}
+
+func (f *fakeFunding) FetchFundingRate(_ context.Context, _ string) (float64, error) {
+	f.hits++
+	return f.rate, nil
+}
+
+func TestRunBacktest_WiresFundingRate(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeStore()
+	sym, _ := store.UpsertSymbol(ctx, models.Symbol{
+		QueryName:    "solana",
+		DisplayName:  "سولانا",
+		ExchangePair: "SOLUSDT",
+		AssetClass:   models.AssetCrypto,
+	})
+
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	candles := make([]models.Candle, 90)
+	for i := range candles {
+		p := 100.0 + float64(i)*0.5
+		candles[i] = models.Candle{
+			Timeframe: "1h",
+			OpenTime:  base.Add(time.Duration(i) * time.Hour),
+			Open:      p,
+			High:      p + 1.5,
+			Low:       p - 1.0,
+			Close:     p + 0.4,
+			Volume:    1000,
+		}
+	}
+	_ = store.ReplaceCandles(ctx, sym.ID, "1h", candles, "binance")
+
+	ff := &fakeFunding{rate: 0.002}
+	svc := NewHistoryServiceWithDeps(store, &fakeBinance{}, &fakeYahoo{})
+	svc.SetFundingClient(ff)
+
+	resp, err := svc.RunBacktest(ctx, BacktestRequest{
+		Symbol:     "SOLUSDT",
+		Timeframe:  "1h",
+		StrategyID: "trend_ob_fvg",
+	})
+	if err != nil {
+		t.Fatalf("RunBacktest error: %v", err)
+	}
+	if ff.hits != 1 {
+		t.Fatalf("expected FetchFundingRate called once, got %d", ff.hits)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].Run.TotalTrades != 0 {
+		t.Fatalf("expected crowded long funding (0.002) to block LONG trades in backtest, got %+v", resp.Results)
+	}
+}

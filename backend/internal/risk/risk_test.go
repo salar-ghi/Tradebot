@@ -28,7 +28,7 @@ func TestEvaluateOrder_SizingAndRRGate(t *testing.T) {
 		t.Fatalf("expected RR=1.6 to be rejected")
 	}
 
-	// Approve ExpectedRR >= 2.0 with 0.5%-1.0% risk sizing
+	// Approve ExpectedRR >= 2.0 with 0.5%-1.0% risk sizing (Confidence on 0..100 scale)
 	ok := mgr.EvaluateOrder(OrderCheckRequest{
 		Symbol:     sol,
 		Direction:  "LONG",
@@ -36,7 +36,7 @@ func TestEvaluateOrder_SizingAndRRGate(t *testing.T) {
 		StopLoss:   95, // $5 stop distance
 		TakeProfit: 112.5,
 		ExpectedRR: 2.5,
-		Confidence: 0.72,
+		Confidence: 72.0,
 		Equity:     10000,
 		Now:        now,
 	})
@@ -45,6 +45,20 @@ func TestEvaluateOrder_SizingAndRRGate(t *testing.T) {
 	}
 	if ok.RiskPct < 0.5 || ok.RiskPct > 1.0 {
 		t.Fatalf("RiskPct = %.3f%%, want in [0.5%%, 1.0%%]", ok.RiskPct)
+	}
+	high := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol:     sol,
+		Direction:  "LONG",
+		EntryPrice: 100,
+		StopLoss:   95,
+		TakeProfit: 112.5,
+		ExpectedRR: 2.5,
+		Confidence: 95.0,
+		Equity:     10000,
+		Now:        now,
+	})
+	if !high.Approved || high.RiskPct <= ok.RiskPct || high.RiskPct > 1.0 {
+		t.Fatalf("expected higher confidence (95 vs 72) to allocate higher risk within [0.5%%, 1.0%%], got low=%.3f%% high=%.3f%%", ok.RiskPct, high.RiskPct)
 	}
 	wantQty := ok.RiskDollars / 5.0
 	if math.Abs(ok.Quantity-wantQty) > 1e-9 {

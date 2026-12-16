@@ -194,14 +194,11 @@ func (m *Manager) EvaluateOrder(req OrderCheckRequest) OrderCheckResult {
 	}
 
 	// Fixed fractional sizing bounded strictly to [0.5%, 1.0%].
+	// Confidence is standardized strictly on [0..100].
 	riskFrac := m.cfg.RiskPerTradePct
 	if req.Confidence > 0 {
-		normConf := req.Confidence
-		if normConf > 1.0 {
-			normConf /= 100.0
-		}
-		// Map normalized confidence [0..1] into [0.005..0.01], clamped tightly.
-		scaled := 0.005 + 0.005*math.Min(1.0, math.Max(0.0, normConf))
+		clamped := math.Min(100.0, math.Max(0.0, req.Confidence)) / 100.0
+		scaled := 0.005 + 0.005*clamped
 		riskFrac = math.Min(0.01, math.Max(0.005, (riskFrac+scaled)/2.0))
 	}
 	if riskFrac < 0.005 {

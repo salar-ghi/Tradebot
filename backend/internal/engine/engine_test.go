@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"tradebot/internal/data"
 	"tradebot/internal/market"
 	"tradebot/internal/models"
 	"tradebot/internal/risk"
@@ -567,5 +568,67 @@ func TestEngine_ExpiresAtAfter12CandlesOrStructureBreak(t *testing.T) {
 	preds2, _ := store.ListPredictions(ctx, 1, "1h", "trend_ob_fvg", "", 5)
 	if len(preds2) == 0 || preds2[0].ID != p2.ID || preds2[0].Status != "EXPIRED" {
 		t.Fatalf("expected p2 auto-expired on opposite structure break, got %+v", preds2)
+	}
+}
+
+type stubDataService struct {
+	calls int
+	snap  *data.DataSnapshot
+}
+
+func (s *stubDataService) GetSnapshot(_ context.Context, _, _ string) (*data.DataSnapshot, error) {
+	s.calls++
+	return s.snap, nil
+}
+
+func TestEngine_RunTickUsesDataServiceSnapshot(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	sol := models.Symbol{ID: 1, QueryName: "solana", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	store.symbols["SOLUSDT"] = sol
+
+	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	candles := make([]models.Candle, 40)
+	for i := range candles {
+		candles[i] = models.Candle{
+			Timeframe: "1h",
+			OpenTime:  base.Add(time.Duration(i) * time.Hour),
+			Open:      100, High: 102, Low: 99, Close: 101, Volume: 1000,
+		}
+	}
+	store.candles["1:1h"] = candles
+	store.metas["1:1h"] = models.DatasetMeta{LastOpenTime: &candles[len(candles)-1].OpenTime}
+	store.metas["1:1d"] = models.DatasetMeta{LastOpenTime: &candles[len(candles)-1].OpenTime}
+
+	imb := 0.25
+	spread := 5.0
+	fund := 0.0001
+	oi := 500000.0
+	ds := &stubDataService{
+		snap: &data.DataSnapshot{
+			Symbol:             sol,
+			Timeframe:          "1h",
+			Candles:            candles,
+			OrderBookImbalance: &imb,
+			SpreadBps:          &spread,
+			FundingRate:        &fund,
+			OpenInterest:       &oi,
+		},
+	}
+
+	eng := NewEngine(store, &memFeed{store: store}, NewPaperBroker(store, 10000), risk.NewManager(risk.DefaultConfig()))
+	eng.SetDataService(ds)
+	eng.nowFn = func() time.Time { return candles[len(candles)-1].OpenTime.Add(2 * time.Hour) }
+	eng.watchedSymbols = []string{"SOLUSDT"}
+	eng.watchedTimeframes = []string{"1h"}
+	if err := eng.RunTick(ctx); err != nil {
+		t.Fatalf("RunTick: %v", err)
+	}
+
+	if ds.calls == 0 {
+		t.Fatalf("expected Engine.RunTick to call DataService.GetSnapshot")
+	}
+	if st, err := eng.Status(ctx); err != nil || st.ActiveRegimes["SOLUSDT:1h"] == "" {
+		t.Fatalf("expected active regime computed from DataSnapshot, got %+v err=%v", st.ActiveRegimes, err)
 	}
 }

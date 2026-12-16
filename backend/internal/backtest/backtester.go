@@ -157,8 +157,7 @@ func Run(
 			continue
 		}
 
-		// Apply MTF confluence, funding guard, and 0-100 confidence threshold for real strategies
-		// while preserving normalized legacy test strategies (Confidence <= 1.0).
+		// Enforce MTF confluence, funding guard, and strict 0-100 Confidence threshold (>= 65).
 		if _, knownBuiltIn := strategy.LookupStrategy(strat.ID()); knownBuiltIn {
 			var htfPtr *strategy.HTFContext
 			if hasHTFMapping && len(orderedHTF) > 0 {
@@ -181,8 +180,10 @@ func Run(
 				i++
 				continue
 			}
-		} else if sig.Confidence > 0 && sig.Confidence <= 1.0 {
-			sig.Confidence *= 100.0
+		} else if sig.Confidence < strategy.MinTradeConfidence {
+			filteredOut++
+			i++
+			continue
 		}
 
 		if filter != nil {

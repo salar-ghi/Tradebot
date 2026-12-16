@@ -16,6 +16,7 @@ import (
 
 	_ "tradebot/docs"
 	"tradebot/internal/config"
+	"tradebot/internal/data"
 	"tradebot/internal/db"
 	"tradebot/internal/engine"
 	"tradebot/internal/handlers"
@@ -45,10 +46,20 @@ func main() {
 	log.Println("SQL Server connected and schema ready")
 
 	yahooClient := market.NewYahooClient()
-	historySvc := service.NewHistoryService(store, market.NewClient(), yahooClient)
+	binanceClient := market.NewClient()
+	fundingClient := market.NewFundingClient()
+	metricsClient := market.NewMetricsClient(store)
+	calendarClient := market.NewCalendarClient(market.DefaultCalendarConfig())
+
+	historySvc := service.NewHistoryService(store, binanceClient, yahooClient)
+	historySvc.SetFundingClient(fundingClient)
+	historySvc.SetMetricsClient(metricsClient)
+
+	dataSvc := data.NewService(historySvc, binanceClient, fundingClient, metricsClient, calendarClient, data.DefaultConfig())
 	streamHub := market.NewStreamHub(yahooClient, store, market.DefaultStreamConfig())
 	paperBroker := engine.NewPaperBroker(store, 10000.0)
 	botEngine := engine.NewEngine(store, historySvc, paperBroker, risk.NewManager(risk.DefaultConfig()))
+	botEngine.SetDataService(dataSvc)
 	botEngine.AttachStreamHub(streamHub)
 
 	api := handlers.NewAPI(historySvc)

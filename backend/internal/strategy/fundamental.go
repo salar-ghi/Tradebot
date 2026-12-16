@@ -22,12 +22,7 @@ type DirectionalFundamentalFilter interface {
 	AllowSignal(ctx context.Context, symbol models.Symbol, direction TradeDirection, now time.Time) (allowed bool, reason string)
 }
 
-type EconomicEvent struct {
-	Title     string    `json:"title"`
-	Currency  string    `json:"currency"` // e.g. "USD", "EUR"
-	Impact    string    `json:"impact"`   // "HIGH", "MEDIUM", "LOW"
-	EventTime time.Time `json:"eventTime"`
-}
+type EconomicEvent = models.EconomicEvent
 
 // MacroFundamentalFilter enforces non-emotional macro guardrails:
 // - Forex/Gold: economic calendar blackout (30 min before to 15 min after high-impact USD/EUR/CPI/NFP/FOMC releases).

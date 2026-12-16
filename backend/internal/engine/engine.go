@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"tradebot/internal/data"
 	"tradebot/internal/market"
 	"tradebot/internal/models"
 	"tradebot/internal/priceaction"
@@ -107,6 +108,9 @@ type reasonPayload struct {
 	HTFBias             string                        `json:"htfBias,omitempty"`
 	VolumeZScore        *float64                      `json:"volumeZScore,omitempty"`
 	FundingRate         *float64                      `json:"fundingRate,omitempty"`
+	OpenInterest        *float64                      `json:"openInterest,omitempty"`
+	OrderBookImbalance  *float64                      `json:"orderBookImbalance,omitempty"`
+	SpreadBps           *float64                      `json:"spreadBps,omitempty"`
 	ConfidenceBreakdown *strategy.ConfidenceBreakdown `json:"confidenceBreakdown,omitempty"`
 }
 
@@ -121,6 +125,7 @@ type Engine struct {
 	riskMgr   *risk.Manager
 	streamHub *market.StreamHub
 	funding   FundingProvider
+	dataSvc   data.DataService
 	nowFn     func() time.Time
 
 	mu                 sync.Mutex
@@ -176,6 +181,12 @@ func (e *Engine) SetFundingClient(fp FundingProvider) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.funding = fp
+}
+
+func (e *Engine) SetDataService(ds data.DataService) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dataSvc = ds
 }
 
 // AttachStreamHub wires a live StreamHub so every live market tick immediately feeds
@@ -488,63 +499,97 @@ func (e *Engine) RunTick(ctx context.Context) error {
 	}
 	symbols := append([]string(nil), e.watchedSymbols...)
 	timeframes := append([]string(nil), e.watchedTimeframes...)
+	dataSvc := e.dataSvc
 	e.mu.Unlock()
 
 	now := e.nowFn()
-	datasets := make(map[string]*models.HistoryResponse)
-	var btcByTF = make(map[string][]models.Candle)
+	snapshots := make(map[string]*data.DataSnapshot)
+	btcByTF := make(map[string][]models.Candle)
 	var tickErrs []string
 
-	// 1. Refresh / load candles for each watched symbol & timeframe.
-	for _, symQuery := range symbols {
-		for _, tf := range timeframes {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			needsRefresh := e.needsCandleRefresh(ctx, symQuery, tf, now)
-			hist, err := e.feed.GetOrDownload(ctx, symQuery, tf, needsRefresh)
-			if err != nil {
-				// Fall back to existing SQL Server cache if upstream refresh temporarily fails.
-				if needsRefresh {
-					if cachedHist, cErr := e.feed.GetOrDownload(ctx, symQuery, tf, false); cErr == nil {
-						hist = cachedHist
-					}
+	// 1. Ensure cache is current and build multi-source DataSnapshots.
+	if dataSvc != nil {
+		for _, symQuery := range symbols {
+			for _, tf := range timeframes {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				if hist == nil {
+				if e.needsCandleRefresh(ctx, symQuery, tf, now) {
+					_, _ = e.feed.GetOrDownload(ctx, symQuery, tf, true)
+				}
+				if htfTF, reqMTF := strategy.HigherTimeframeFor(tf); reqMTF && e.needsCandleRefresh(ctx, symQuery, htfTF, now) {
+					_, _ = e.feed.GetOrDownload(ctx, symQuery, htfTF, true)
+				}
+				snap, err := dataSvc.GetSnapshot(ctx, symQuery, tf)
+				if err != nil {
 					tickErrs = append(tickErrs, fmt.Sprintf("%s %s: %v", symQuery, tf, err))
 					continue
 				}
-			}
-			if len(hist.Candles) > 0 {
-				e.broker.SetMarkPrice(hist.Symbol.ExchangePair, hist.Candles[len(hist.Candles)-1].Close)
-			}
-			key := hist.Symbol.ExchangePair + ":" + tf
-			datasets[key] = hist
-			if strings.EqualFold(hist.Symbol.ExchangePair, "BTCUSDT") {
-				btcByTF[tf] = hist.Candles
+				if snap == nil {
+					continue
+				}
+				if len(snap.Candles) > 0 {
+					e.broker.SetMarkPrice(snap.Symbol.ExchangePair, snap.Candles[len(snap.Candles)-1].Close)
+				}
+				key := snap.Symbol.ExchangePair + ":" + tf
+				snapshots[key] = snap
+				if strings.EqualFold(snap.Symbol.ExchangePair, "BTCUSDT") {
+					btcByTF[tf] = snap.Candles
+				}
 			}
 		}
-	}
-
-	// Ensure supervisory higher timeframes (4h for 15m, 1d for 1h) are loaded for MTF confluence.
-	htfByKey := make(map[string][]models.Candle)
-	for k, hist := range datasets {
-		htfByKey[k] = hist.Candles
-	}
-	for _, hist := range datasets {
-		htfTF, reqMTF := strategy.HigherTimeframeFor(hist.Timeframe)
-		if !reqMTF {
-			continue
+	} else {
+		datasets := make(map[string]*models.HistoryResponse)
+		for _, symQuery := range symbols {
+			for _, tf := range timeframes {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				needsRefresh := e.needsCandleRefresh(ctx, symQuery, tf, now)
+				hist, err := e.feed.GetOrDownload(ctx, symQuery, tf, needsRefresh)
+				if err != nil {
+					if needsRefresh {
+						if cachedHist, cErr := e.feed.GetOrDownload(ctx, symQuery, tf, false); cErr == nil {
+							hist = cachedHist
+						}
+					}
+					if hist == nil {
+						tickErrs = append(tickErrs, fmt.Sprintf("%s %s: %v", symQuery, tf, err))
+						continue
+					}
+				}
+				if len(hist.Candles) > 0 {
+					e.broker.SetMarkPrice(hist.Symbol.ExchangePair, hist.Candles[len(hist.Candles)-1].Close)
+				}
+				key := hist.Symbol.ExchangePair + ":" + tf
+				datasets[key] = hist
+				if strings.EqualFold(hist.Symbol.ExchangePair, "BTCUSDT") {
+					btcByTF[tf] = hist.Candles
+				}
+			}
 		}
-		htfKey := hist.Symbol.ExchangePair + ":" + htfTF
-		if _, ok := htfByKey[htfKey]; ok {
-			continue
-		}
-		needsHTFRefresh := e.needsCandleRefresh(ctx, hist.Symbol.ExchangePair, htfTF, now)
-		if htfHist, hErr := e.feed.GetOrDownload(ctx, hist.Symbol.ExchangePair, htfTF, needsHTFRefresh); hErr == nil && htfHist != nil {
-			htfByKey[htfKey] = htfHist.Candles
-		} else if htfCandles, cErr := e.store.GetCandles(ctx, hist.Symbol.ID, htfTF); cErr == nil && len(htfCandles) > 0 {
-			htfByKey[htfKey] = htfCandles
+		events := loadEconomicEventsFromEnv()
+		for key, hist := range datasets {
+			var htfCandles []models.Candle
+			htfTF, reqMTF := strategy.HigherTimeframeFor(hist.Timeframe)
+			if reqMTF {
+				if hHist, ok := datasets[hist.Symbol.ExchangePair+":"+htfTF]; ok {
+					htfCandles = hHist.Candles
+				} else if hHist, hErr := e.feed.GetOrDownload(ctx, hist.Symbol.ExchangePair, htfTF, e.needsCandleRefresh(ctx, hist.Symbol.ExchangePair, htfTF, now)); hErr == nil && hHist != nil {
+					htfCandles = hHist.Candles
+				} else if hCandles, cErr := e.store.GetCandles(ctx, hist.Symbol.ID, htfTF); cErr == nil && len(hCandles) > 0 {
+					htfCandles = hCandles
+				}
+			}
+			snapshots[key] = &data.DataSnapshot{
+				Symbol:       hist.Symbol,
+				Timeframe:    hist.Timeframe,
+				CapturedAt:   now,
+				Candles:      hist.Candles,
+				HTFTimeframe: htfTF,
+				HTFCandles:   htfCandles,
+				MacroEvents:  events,
+			}
 		}
 	}
 
@@ -564,18 +609,13 @@ func (e *Engine) RunTick(ctx context.Context) error {
 		tickErrs = append(tickErrs, fmt.Sprintf("grade predictions: %v", err))
 	}
 
-	// 3. Evaluate strategies on newly closed candles.
-	events := loadEconomicEventsFromEnv()
-	for _, hist := range datasets {
+	// 3. Evaluate strategies using pre-fetched DataSnapshots (no HTTP/DB calls inside strategy layer).
+	for _, snap := range snapshots {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var htfCandles []models.Candle
-		if htfTF, ok := strategy.HigherTimeframeFor(hist.Timeframe); ok {
-			htfCandles = htfByKey[hist.Symbol.ExchangePair+":"+htfTF]
-		}
-		if err := e.evaluateDataset(ctx, hist.Symbol, hist.Timeframe, hist.Candles, htfCandles, btcByTF[hist.Timeframe], events, now); err != nil {
-			tickErrs = append(tickErrs, fmt.Sprintf("evaluate %s %s: %v", hist.Symbol.ExchangePair, hist.Timeframe, err))
+		if err := e.evaluateSnapshot(ctx, snap, btcByTF[snap.Timeframe], now); err != nil {
+			tickErrs = append(tickErrs, fmt.Sprintf("evaluate %s %s: %v", snap.Symbol.ExchangePair, snap.Timeframe, err))
 		}
 	}
 
@@ -605,18 +645,19 @@ func (e *Engine) needsCandleRefresh(ctx context.Context, symQuery, tf string, no
 	return now.Sub(meta.LastOpenTime.UTC()) >= dur
 }
 
-func (e *Engine) evaluateDataset(
+func (e *Engine) evaluateSnapshot(
 	ctx context.Context,
-	sym models.Symbol,
-	tf string,
-	candles []models.Candle,
-	htfCandles []models.Candle,
+	snap *data.DataSnapshot,
 	btcCandles []models.Candle,
-	events []strategy.EconomicEvent,
 	now time.Time,
 ) error {
+	if snap == nil {
+		return nil
+	}
+	sym := snap.Symbol
+	tf := snap.Timeframe
 	dur := timeframeDuration(tf)
-	closed := candles
+	closed := snap.Candles
 	if len(closed) >= 2 && closed[len(closed)-1].OpenTime.UTC().Add(dur).After(now) {
 		closed = closed[:len(closed)-1]
 	}
@@ -645,24 +686,26 @@ func (e *Engine) evaluateDataset(
 	pa := priceaction.AnalyzeDefault(window, tf)
 
 	var htfCtx *strategy.HTFContext
-	if htfTF, ok := strategy.HigherTimeframeFor(tf); ok && len(htfCandles) > 0 {
-		closedHTF := strategy.CompletedHTFCandles(htfCandles, strategy.TimeframeDuration(htfTF), signalBar.OpenTime.UTC().Add(dur), 250)
+	if htfTF, ok := strategy.HigherTimeframeFor(tf); ok && len(snap.HTFCandles) > 0 {
+		closedHTF := strategy.CompletedHTFCandles(snap.HTFCandles, strategy.TimeframeDuration(htfTF), signalBar.OpenTime.UTC().Add(dur), 250)
 		if len(closedHTF) >= 10 {
 			evaluated := strategy.EvaluateHTF(closedHTF, htfTF)
 			htfCtx = &evaluated
 		}
 	}
 
-	var fundingPtr *float64
-	hasFunding := false
-	filter := strategy.NewMacroFundamentalFilter(events, btcCandles)
-	if sym.AssetClass == models.AssetCrypto && fundingClient != nil {
+	fundingPtr := snap.FundingRate
+	hasFunding := fundingPtr != nil
+	filter := strategy.NewMacroFundamentalFilter(snap.MacroEvents, btcCandles)
+	if sym.AssetClass == models.AssetCrypto && !hasFunding && fundingClient != nil {
 		if rate, fErr := fundingClient.FetchFundingRate(ctx, sym.ExchangePair); fErr == nil {
 			fundingPtr = &rate
 			hasFunding = true
-			filter.MaxFundingRate = strategy.MaxCrowdedLongFunding
-			filter.FundingRates[strings.ToUpper(sym.ExchangePair)] = rate
 		}
+	}
+	if hasFunding && fundingPtr != nil {
+		filter.MaxFundingRate = strategy.MaxCrowdedLongFunding
+		filter.FundingRates[strings.ToUpper(sym.ExchangePair)] = *fundingPtr
 	}
 
 	e.mu.Lock()
@@ -688,13 +731,16 @@ func (e *Engine) evaluateDataset(
 
 		blockedBy := ""
 
-		// 1. MTF confluence, Funding Rate & Structured 0-100 Confidence Gate (>= 65).
+		// 1. MTF confluence, Funding Rate, OrderBook Imbalance & Structured 0-100 Confidence Gate (>= 65).
 		evalCtx := strategy.EvalContext{
-			Symbol:         sym,
-			Timeframe:      tf,
-			HTF:            htfCtx,
-			FundingRate:    fundingPtr,
-			HasFundingRate: hasFunding,
+			Symbol:             sym,
+			Timeframe:          tf,
+			HTF:                htfCtx,
+			FundingRate:        fundingPtr,
+			HasFundingRate:     hasFunding,
+			OrderBookImbalance: snap.OrderBookImbalance,
+			SpreadBps:          snap.SpreadBps,
+			OpenInterest:       snap.OpenInterest,
 		}
 		if accepted, scoreReason := strategy.ScoreAndValidate(sig, st, window, pa, regRes, evalCtx); !accepted {
 			blockedBy = scoreReason
@@ -768,6 +814,9 @@ func (e *Engine) evaluateDataset(
 			HTFBias:             sig.HTFBias,
 			VolumeZScore:        sig.VolumeZScore,
 			FundingRate:         sig.FundingRate,
+			OpenInterest:        snap.OpenInterest,
+			OrderBookImbalance:  snap.OrderBookImbalance,
+			SpreadBps:           snap.SpreadBps,
 			ConfidenceBreakdown: sig.ConfidenceBreakdown,
 		})
 

@@ -111,6 +111,13 @@ type DatasetPriceStats struct {
 	LastOpenTime  *time.Time `json:"lastOpenTime,omitempty"`
 }
 
+type EconomicEvent struct {
+	Title     string    `json:"title"`
+	Currency  string    `json:"currency"` // e.g. "USD", "EUR"
+	Impact    string    `json:"impact"`   // "HIGH", "MEDIUM", "LOW"
+	EventTime time.Time `json:"eventTime"`
+}
+
 type OpenPaperTrade struct {
 	ID           int64
 	PredictionID *int64

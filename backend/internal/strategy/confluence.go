@@ -37,11 +37,14 @@ type HTFContext struct {
 }
 
 type EvalContext struct {
-	Symbol         models.Symbol
-	Timeframe      string
-	HTF            *HTFContext
-	FundingRate    *float64
-	HasFundingRate bool
+	Symbol             models.Symbol
+	Timeframe          string
+	HTF                *HTFContext
+	FundingRate        *float64
+	HasFundingRate     bool
+	OrderBookImbalance *float64
+	SpreadBps          *float64
+	OpenInterest       *float64
 }
 
 // HigherTimeframeFor returns the supervisory higher timeframe required for 15m/1h signals.
@@ -349,7 +352,32 @@ func ScoreAndValidate(
 		}
 	}
 
-	volFundingScore := math.Min(20.0, volScore+fundingScore)
+	obDelta := 0.0
+	if evalCtx.OrderBookImbalance != nil {
+		imb := *evalCtx.OrderBookImbalance
+		sig.Reasons = append(sig.Reasons, fmt.Sprintf("obImb=%.2f", imb))
+		if sig.Direction == DirectionLong {
+			if imb >= 0.15 {
+				obDelta = 2.0
+			} else if imb <= -0.45 {
+				obDelta = -2.0
+			}
+		} else if sig.Direction == DirectionShort {
+			if imb <= -0.15 {
+				obDelta = 2.0
+			} else if imb >= 0.45 {
+				obDelta = -2.0
+			}
+		}
+	}
+	if evalCtx.SpreadBps != nil {
+		sig.Reasons = append(sig.Reasons, fmt.Sprintf("spreadBps=%.1f", *evalCtx.SpreadBps))
+	}
+	if evalCtx.OpenInterest != nil {
+		sig.Reasons = append(sig.Reasons, fmt.Sprintf("oi=%.0f", *evalCtx.OpenInterest))
+	}
+
+	volFundingScore := math.Max(0, math.Min(20.0, volScore+fundingScore+obDelta))
 	total := math.Round((htfScore+regimeScore+paScore+volFundingScore)*10) / 10
 	if total > 100 {
 		total = 100

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"tradebot/internal/models"
@@ -18,14 +20,40 @@ var SupportedTimeframes = []string{"1m", "5m", "15m", "30m", "1h", "4h", "1d", "
 type Client struct {
 	http *http.Client
 	base string
+
+	depthMu    sync.RWMutex
+	depthCache map[string]cachedOrderBook
+}
+
+type OrderBookStats struct {
+	Symbol    string    `json:"symbol"`
+	BestBid   float64   `json:"bestBid"`
+	BestAsk   float64   `json:"bestAsk"`
+	SpreadBps float64   `json:"spreadBps"`
+	Imbalance float64   `json:"imbalance"` // (bidVol - askVol) / (bidVol + askVol) in [-1..+1]
+	FetchedAt time.Time `json:"fetchedAt"`
+}
+
+type cachedOrderBook struct {
+	stats     OrderBookStats
+	fetchedAt time.Time
 }
 
 func NewClient() *Client {
+	return NewClientWithBaseURL("https://data-api.binance.vision", nil)
+}
+
+func NewClientWithBaseURL(base string, httpClient *http.Client) *Client {
+	if strings.TrimSpace(base) == "" {
+		base = "https://data-api.binance.vision"
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
 	return &Client{
-		http: &http.Client{Timeout: 30 * time.Second},
-		// data-api.binance.vision is the public market-data mirror and is more
-		// reachable than api.binance.com on restricted networks.
-		base: "https://data-api.binance.vision",
+		http:       httpClient,
+		base:       strings.TrimRight(base, "/"),
+		depthCache: make(map[string]cachedOrderBook),
 	}
 }
 
@@ -132,6 +160,124 @@ func (c *Client) FetchHistory(ctx context.Context, pair, timeframe string) ([]mo
 		unique = append(unique, cndl)
 	}
 	return ApplyCandleCap(timeframe, unique), nil
+}
+
+const defaultDepthTTL = 15 * time.Second
+
+// FetchOrderBookDepth queries /api/v3/depth?symbol=<pair>&limit=<limit> and computes
+// bid/ask volume imbalance [-1..+1] and top-of-book spread in bps, cached for 15s.
+func (c *Client) FetchOrderBookDepth(ctx context.Context, pair string, limit int) (*OrderBookStats, error) {
+	sym := strings.ToUpper(strings.TrimSpace(pair))
+	if sym == "" {
+		return nil, fmt.Errorf("pair is required")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	now := time.Now().UTC()
+	cacheKey := fmt.Sprintf("%s:%d", sym, limit)
+	c.depthMu.RLock()
+	if c.depthCache != nil {
+		if hit, ok := c.depthCache[cacheKey]; ok && now.Sub(hit.fetchedAt) < defaultDepthTTL {
+			cp := hit.stats
+			c.depthMu.RUnlock()
+			return &cp, nil
+		}
+	}
+	c.depthMu.RUnlock()
+
+	q := url.Values{}
+	q.Set("symbol", sym)
+	q.Set("limit", strconv.Itoa(limit))
+	u := c.base + "/api/v3/depth?" + q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("binance depth %s: %s", resp.Status, string(body))
+	}
+
+	var payload struct {
+		Bids [][]string `json:"bids"`
+		Asks [][]string `json:"asks"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode binance depth: %w", err)
+	}
+
+	var bestBid, bidVol float64
+	for i, row := range payload.Bids {
+		if len(row) < 2 {
+			continue
+		}
+		px, errP := strconv.ParseFloat(row[0], 64)
+		qty, errQ := strconv.ParseFloat(row[1], 64)
+		if errP != nil || errQ != nil || px <= 0 || qty < 0 {
+			continue
+		}
+		if i == 0 || px > bestBid {
+			bestBid = px
+		}
+		bidVol += qty
+	}
+
+	var bestAsk, askVol float64
+	for i, row := range payload.Asks {
+		if len(row) < 2 {
+			continue
+		}
+		px, errP := strconv.ParseFloat(row[0], 64)
+		qty, errQ := strconv.ParseFloat(row[1], 64)
+		if errP != nil || errQ != nil || px <= 0 || qty < 0 {
+			continue
+		}
+		if i == 0 || px < bestAsk || bestAsk == 0 {
+			bestAsk = px
+		}
+		askVol += qty
+	}
+
+	imbalance := 0.0
+	if total := bidVol + askVol; total > 0 {
+		imbalance = (bidVol - askVol) / total
+	}
+	spreadBps := 0.0
+	if bestBid > 0 && bestAsk >= bestBid {
+		mid := (bestBid + bestAsk) / 2.0
+		if mid > 0 {
+			spreadBps = ((bestAsk - bestBid) / mid) * 10000.0
+		}
+	}
+
+	stats := OrderBookStats{
+		Symbol:    sym,
+		BestBid:   bestBid,
+		BestAsk:   bestAsk,
+		SpreadBps: spreadBps,
+		Imbalance: imbalance,
+		FetchedAt: now,
+	}
+
+	c.depthMu.Lock()
+	if c.depthCache == nil {
+		c.depthCache = make(map[string]cachedOrderBook)
+	}
+	c.depthCache[cacheKey] = cachedOrderBook{stats: stats, fetchedAt: now}
+	c.depthMu.Unlock()
+
+	return &stats, nil
 }
 
 func (c *Client) fetchKlinesPage(ctx context.Context, pair, interval string, endTime int64, limit int) ([]models.Candle, error) {

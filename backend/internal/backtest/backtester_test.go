@@ -79,7 +79,7 @@ func (s *spyStrategy) Evaluate(candles []models.Candle, _ priceaction.Analysis, 
 			StopLoss:   entry - 2.0,
 			TakeProfit: entry + 4.0,
 			ExpectedRR: 2.0,
-			Confidence: 1.0,
+			Confidence: 100.0,
 			SignalTime: last.OpenTime,
 		}
 	}

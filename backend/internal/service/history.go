@@ -77,6 +77,10 @@ type MetricsMarket interface {
 	GetCryptoMetrics(ctx context.Context, exchangePair string) (*market.CoinMetrics, bool, error)
 }
 
+type FundingMarket interface {
+	FetchFundingRate(ctx context.Context, exchangePair string) (float64, error)
+}
+
 type BinanceMarket interface {
 	ValidatePair(ctx context.Context, pair string) (bool, error)
 	FetchHistory(ctx context.Context, pair, timeframe string) ([]models.Candle, error)
@@ -91,6 +95,7 @@ type HistoryService struct {
 	binance BinanceMarket
 	yahoo   YahooMarket
 	metrics MetricsMarket
+	funding FundingMarket
 }
 
 func NewHistoryService(store *db.Store, binance *market.Client, yahoo *market.YahooClient) *HistoryService {
@@ -106,6 +111,7 @@ func NewHistoryService(store *db.Store, binance *market.Client, yahoo *market.Ya
 		binance: binance,
 		yahoo:   yahoo,
 		metrics: market.NewMetricsClient(metricsCache),
+		funding: market.NewFundingClient(),
 	}
 }
 
@@ -121,6 +127,10 @@ func NewHistoryServiceWithDeps(store HistoryStore, binance BinanceMarket, yahoo 
 
 func (s *HistoryService) SetMetricsClient(mc MetricsMarket) {
 	s.metrics = mc
+}
+
+func (s *HistoryService) SetFundingClient(fc FundingMarket) {
+	s.funding = fc
 }
 
 func (s *HistoryService) GetOrDownload(ctx context.Context, query, timeframe string, forceRefresh bool) (*models.HistoryResponse, error) {
@@ -415,6 +425,13 @@ func (s *HistoryService) RunBacktest(ctx context.Context, req BacktestRequest) (
 		candles = candles[len(candles)-req.Lookback:]
 	}
 
+	var fundingRatePtr *float64
+	if sym.AssetClass == models.AssetCrypto && s.funding != nil {
+		if rate, fErr := s.funding.FetchFundingRate(ctx, sym.ExchangePair); fErr == nil {
+			fundingRatePtr = &rate
+		}
+	}
+
 	var filter strategy.FundamentalFilter
 	useFilter := req.UseFundamentalFilter == nil || *req.UseFundamentalFilter
 	if useFilter {
@@ -432,10 +449,16 @@ func (s *HistoryService) RunBacktest(ctx context.Context, req BacktestRequest) (
 				events = loaded
 			}
 		}
-		filter = strategy.NewMacroFundamentalFilter(events, btcCandles)
+		macroFilter := strategy.NewMacroFundamentalFilter(events, btcCandles)
+		if fundingRatePtr != nil {
+			macroFilter.MaxFundingRate = strategy.MaxCrowdedLongFunding
+			macroFilter.FundingRates[strings.ToUpper(sym.ExchangePair)] = *fundingRatePtr
+		}
+		filter = macroFilter
 	}
 
 	cfg := backtest.DefaultConfig(sym.AssetClass)
+	cfg.FundingRate = fundingRatePtr
 	if htfTF, ok := strategy.HigherTimeframeFor(timeframe); ok {
 		if htfCandles, hErr := s.store.GetCandles(ctx, sym.ID, htfTF); hErr == nil && len(htfCandles) > 0 {
 			cfg.HTFCandles = htfCandles
