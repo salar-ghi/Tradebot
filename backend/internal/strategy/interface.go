@@ -74,24 +74,30 @@ type MultiStrategyResult struct {
 	Consensus  VoteConsensus                       `json:"consensus"`
 }
 
-// AllPluggableStrategies returns all 10 orthogonal stateless strategies grouped across
-// technical (5), fundamental (2), quantitative (2), and onchain/derivatives (1).
+// AllPluggableStrategies returns all 16 orthogonal stateless strategies grouped across
+// technical (6), fundamental (3), quantitative (5), and onchain/derivatives (2).
 func AllPluggableStrategies() []PluggableStrategy {
 	return []PluggableStrategy{
-		// Technical (5)
+		// Technical (6)
 		&EMACrossStrategy{},
 		&RSIMeanReversionStrategy{},
 		&DonchianBreakoutStrategy{},
 		&BollingerSqueezeStrategy{},
 		&VWAPReversionStrategy{},
-		// Fundamental (2)
+		&MTFEMAAlignmentStrategy{},
+		// Fundamental (3)
 		&MacroNewsFilterStrategy{},
 		&MacroTrendBiasStrategy{},
-		// Quantitative (2)
+		&InflationTrendBiasStrategy{},
+		// Quantitative (5)
 		&VolatilityRegimeBreakStrategy{},
 		&MarketStructureOBFVGStrategy{},
-		// On-Chain / Derivatives (1)
+		&MomentumFactorStrategy{},
+		&CorrelationBreakdownStrategy{},
+		&ZScoreMeanReversionStrategy{},
+		// On-Chain / Derivatives (2)
 		&FundingOISentimentStrategy{},
+		&OnChainActivitySpikeStrategy{},
 	}
 }
 

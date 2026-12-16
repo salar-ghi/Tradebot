@@ -113,6 +113,31 @@ func (c *stubCalendar) GetMacroEvents(_ context.Context, _ time.Time) ([]market.
 	return c.events, nil
 }
 
+type stubYahooDirect struct {
+	calls   atomic.Int32
+	candles []models.Candle
+}
+
+func (y *stubYahooDirect) FetchHistory(_ context.Context, _ string, tf string) ([]models.Candle, error) {
+	y.calls.Add(1)
+	out := make([]models.Candle, len(y.candles))
+	copy(out, y.candles)
+	for i := range out {
+		out[i].Timeframe = tf
+	}
+	return out, nil
+}
+
+type stubCoinVol struct {
+	calls atomic.Int32
+	vol   float64
+}
+
+func (v *stubCoinVol) FetchCoinVolume24hUSD(_ context.Context, _ string) (float64, error) {
+	v.calls.Add(1)
+	return v.vol, nil
+}
+
 func TestDataService_GetSnapshotAggregatesAll4SourcesAndCaches(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
@@ -145,8 +170,17 @@ func TestDataService_GetSnapshotAggregatesAll4SourcesAndCaches(t *testing.T) {
 	var svcInterface DataService
 	svc := NewService(candles, depth, deriv, metrics, cal, Config{
 		SnapshotTTL:    15 * time.Second,
+		BenchmarkTTL:   15 * time.Minute,
 		OrderBookLimit: 20,
 	})
+	yahooDirect := &stubYahooDirect{
+		candles: []models.Candle{
+			{Timeframe: "1h", OpenTime: t0, Open: 106.0, High: 106.5, Low: 105.8, Close: 106.3},
+		},
+	}
+	coinVol := &stubCoinVol{vol: 2500000000}
+	svc.SetYahooSource(yahooDirect)
+	svc.SetCoinVolumeSource(coinVol)
 	svcInterface = svc
 
 	now := t0.Add(time.Hour)
@@ -198,5 +232,66 @@ func TestDataService_GetSnapshotAggregatesAll4SourcesAndCaches(t *testing.T) {
 	}
 	if degraded.OpenInterest != nil || degraded.SourceErrors["open_interest"] == "" || len(degraded.Candles) != 1 {
 		t.Fatalf("expected partial SourceErrors recorded cleanly, got %+v", degraded)
+	}
+}
+
+func TestDataService_HydratesAndCachesDXYAndBenchmarks(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	candles := &stubCandles{
+		candles: map[string][]models.Candle{
+			"SOLUSDT:1h":  {{Timeframe: "1h", OpenTime: t0, Open: 55, High: 56, Low: 54, Close: 55.8, Volume: 1000}},
+			"SOLUSDT:1d":  {{Timeframe: "1d", OpenTime: t0, Open: 50, High: 57, Low: 49, Close: 55.8, Volume: 20000}},
+			"BTCUSDT:1h":  {{Timeframe: "1h", OpenTime: t0, Open: 90000, High: 91000, Low: 89000, Close: 90500, Volume: 500}},
+			"GC=F:1h":     {{Timeframe: "1h", OpenTime: t0, Open: 2650, High: 2660, Low: 2640, Close: 2655, Volume: 0}},
+			"GC=F:1d":     {{Timeframe: "1d", OpenTime: t0, Open: 2640, High: 2665, Low: 2630, Close: 2655, Volume: 0}},
+			"CL=F:1h":     {{Timeframe: "1h", OpenTime: t0, Open: 70, High: 71, Low: 69, Close: 70.5, Volume: 0}},
+			"EURUSD=X:1h": {{Timeframe: "1h", OpenTime: t0, Open: 1.05, High: 1.055, Low: 1.045, Close: 1.052, Volume: 0}},
+			"EURUSD=X:1d": {{Timeframe: "1d", OpenTime: t0, Open: 1.04, High: 1.056, Low: 1.038, Close: 1.052, Volume: 0}},
+		},
+	}
+	yahooDirect := &stubYahooDirect{
+		candles: []models.Candle{{Timeframe: "1h", OpenTime: t0, Open: 106.0, High: 106.8, Low: 105.9, Close: 106.5}},
+	}
+	coinVol := &stubCoinVol{vol: 3330000000.0}
+
+	svc := NewService(candles, &stubDepth{}, &stubDerivatives{}, &stubMetrics{}, &stubCalendar{}, Config{
+		SnapshotTTL:    15 * time.Second,
+		BenchmarkTTL:   15 * time.Minute,
+		OrderBookLimit: 20,
+	})
+	svc.SetYahooSource(yahooDirect)
+	svc.SetCoinVolumeSource(coinVol)
+	now := t0
+	svc.nowFn = func() time.Time { return now }
+
+	// 1. GC=F fetches DXY (DX-Y.NYB via YahooDirectSource), EURUSD=X, and CL=F cleanly.
+	gcSnap, err := svc.GetSnapshot(ctx, "GC=F", "1h")
+	if err != nil {
+		t.Fatalf("GetSnapshot GC=F: %v", err)
+	}
+	if len(gcSnap.DXYCandles) != 1 || len(gcSnap.EURCandles) != 1 || len(gcSnap.OilCandles) != 1 || yahooDirect.calls.Load() != 1 {
+		t.Fatalf("expected DXY/EUR/Oil hydrated and 1 Yahoo DXY call, got dxy=%d eur=%d oil=%d calls=%d",
+			len(gcSnap.DXYCandles), len(gcSnap.EURCandles), len(gcSnap.OilCandles), yahooDirect.calls.Load())
+	}
+
+	// 2. EURUSD=X within BenchmarkTTL reuses cached DXY candles without re-hitting YahooClient.
+	eurSnap, err := svc.GetSnapshot(ctx, "EURUSD=X", "1h")
+	if err != nil {
+		t.Fatalf("GetSnapshot EURUSD=X: %v", err)
+	}
+	if len(eurSnap.DXYCandles) != 1 || yahooDirect.calls.Load() != 1 {
+		t.Fatalf("expected cached DX-Y.NYB reused (calls=%d)", yahooDirect.calls.Load())
+	}
+
+	// 3. Crypto snapshot populates BTCCandles, Gold/Oil proxies, and CoinGecko Volume24hUSD / MarketCap ratio.
+	solSnap, err := svc.GetSnapshot(ctx, "SOLUSDT", "1h")
+	if err != nil {
+		t.Fatalf("GetSnapshot SOLUSDT: %v", err)
+	}
+	if len(solSnap.BTCCandles) != 1 || solSnap.Volume24hUSD == nil || *solSnap.Volume24hUSD != 3330000000.0 ||
+		solSnap.VolumeMarketCapRatio == nil || *solSnap.VolumeMarketCapRatio < 0.099 || *solSnap.VolumeMarketCapRatio > 0.101 {
+		t.Fatalf("expected BTCCandles & Volume/MarketCap ratio=0.10, got %+v", solSnap)
 	}
 }

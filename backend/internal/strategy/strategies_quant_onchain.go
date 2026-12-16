@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"tradebot/internal/data"
 	"tradebot/internal/models"
@@ -270,4 +271,413 @@ func (s *FundingOISentimentStrategy) Evaluate(snapshot *data.DataSnapshot, pa *p
 	}
 
 	return neutralVote(s, regime, 46, "برآیند احساسات مشتقات متعادل یا متناقض است: "+detail)
+}
+
+// 13. onchain_activity_spike — Crypto institutional accumulation/distribution via Volume Z-Score >= 2.0,
+// Open Interest participation, and CoinGecko 24h Volume/MarketCap turnover velocity.
+type OnChainActivitySpikeStrategy struct{}
+
+func (s *OnChainActivitySpikeStrategy) ID() string   { return "onchain_activity_spike" }
+func (s *OnChainActivitySpikeStrategy) Name() string { return "On-Chain & Volume Velocity Spike" }
+func (s *OnChainActivitySpikeStrategy) NameFA() string {
+	return "جهش فعالیت آن‌چین و سرعت گردش حجم"
+}
+func (s *OnChainActivitySpikeStrategy) Category() StrategyCategory { return CategoryOnChain }
+func (s *OnChainActivitySpikeStrategy) DescriptionFA() string {
+	return "جهش غیرعادی حجم معاملات (Z-Score >= 2.0)، قراردادهای باز (Open Interest) و نسبت گردش ۲۴ ساعته حجم به ارزش بازار (Volume/MCap) را برای تشخیص انباشت یا توزیع نهادی تحلیل می‌کند."
+}
+func (s *OnChainActivitySpikeStrategy) AllowedRegimes() []Regime {
+	return []Regime{RegimeTrendingUp, RegimeTrendingDown, RegimeHighVolatility, RegimeRanging}
+}
+
+func (s *OnChainActivitySpikeStrategy) Evaluate(snapshot *data.DataSnapshot, pa *priceaction.Analysis, regime Regime) StrategyVote {
+	if snapshot == nil || snapshot.Symbol.AssetClass != models.AssetCrypto {
+		return neutralVote(s, regime, 0, "شاخص‌های آن‌چین و سرعت گردش ارزش بازار تنها برای بازار رمزارزها فعال است.")
+	}
+	candles, ok := snapshotCandles(snapshot, 25)
+	if !ok {
+		return neutralVote(s, regime, 0, "داده کندلی کافی برای محاسبه Z-Score جهش فعالیت موجود نیست.")
+	}
+
+	volZ, hasVolZ := LatestVolumeZScore(candles, 20)
+	if !hasVolZ {
+		return neutralVote(s, regime, 25, "داده حجم معاملات برای پایش جهش آن‌چین/بازار صفر یا ناموجود است.")
+	}
+
+	hasOI := snapshot.OpenInterest != nil && *snapshot.OpenInterest > 0
+	hasTurnover := snapshot.VolumeMarketCapRatio != nil && *snapshot.VolumeMarketCapRatio > 0
+	turnover := 0.0
+	if hasTurnover {
+		turnover = *snapshot.VolumeMarketCapRatio
+	}
+
+	notes := []string{fmt.Sprintf("Vol Z=%.2f", volZ)}
+	if hasTurnover {
+		notes = append(notes, fmt.Sprintf("Turnover=%.1f%%", turnover*100.0))
+	}
+	if hasOI {
+		notes = append(notes, fmt.Sprintf("OI=%.0f", *snapshot.OpenInterest))
+	}
+	detail := strings.Join(notes, " | ")
+
+	if volZ < 2.0 {
+		return neutralVote(s, regime, 40, "جهش فعالیت غیرعادی (Vol Z >= 2.0) ثبت نشده است ("+detail+").")
+	}
+
+	n := len(candles)
+	last := candles[n-1]
+	rng := last.High - last.Low
+	closePos := 0.5
+	if rng > 0 {
+		closePos = (last.Close - last.Low) / rng
+	}
+	delta3 := last.Close - candles[n-4].Close
+
+	accum := (last.Close > last.Open && closePos >= 0.55) || (closePos >= 0.72 && delta3 >= 0)
+	distrib := (last.Close < last.Open && closePos <= 0.45) || (closePos <= 0.28 && delta3 <= 0)
+
+	if !accum && !distrib {
+		return neutralVote(s, regime, 46, "جهش حجم معاملاتی دیده شد اما جهت انباشت یا توزیع نهادی قاطع نیست ("+detail+").")
+	}
+
+	conf := 64.0 + math.Min(14.0, (volZ-2.0)*6.0)
+	if hasOI {
+		conf += 6.0
+	}
+	if hasTurnover && turnover >= 0.08 {
+		conf += 8.0
+	} else if hasTurnover && turnover >= 0.04 {
+		conf += 4.0
+	}
+	if snapshot.OrderBookImbalance != nil {
+		imb := *snapshot.OrderBookImbalance
+		if (accum && imb >= 0.15) || (distrib && imb <= -0.15) {
+			conf += 4.0
+		}
+	}
+	conf = adjustRegimeConfidence(s, regime, conf)
+
+	paVal := snapshotPA(snapshot, pa)
+	atr := snapshotATR(candles, paVal)
+	entry := last.Close
+
+	if accum {
+		sl := boundedSL(entry, last.Low-0.4*atr, atr, 1.0, 2.5, SignalLong)
+		tp := targetFromRisk(entry, sl, 2.2, SignalLong)
+		return directionalVote(s, regime, SignalLong, conf, entry, sl, tp, "سیگنال انباشت نهادی و جهش فعالیت آن‌چین ("+detail+")")
+	}
+
+	sl := boundedSL(entry, last.High+0.4*atr, atr, 1.0, 2.5, SignalShort)
+	tp := targetFromRisk(entry, sl, 2.2, SignalShort)
+	return directionalVote(s, regime, SignalShort, conf, entry, sl, tp, "سیگنال توزیع نهادی و جهش فعالیت آن‌چین ("+detail+")")
+}
+
+// 14. momentum_factor — Quantitative 12-hour risk-adjusted return (Return_12h / ATR) and strength rank.
+type MomentumFactorStrategy struct{}
+
+func (s *MomentumFactorStrategy) ID() string   { return "momentum_factor" }
+func (s *MomentumFactorStrategy) Name() string { return "12h Risk-Adjusted Momentum Factor" }
+func (s *MomentumFactorStrategy) NameFA() string {
+	return "فاکتور مومنتوم تعدیل‌شده به ریسک (۱۲ ساعته)"
+}
+func (s *MomentumFactorStrategy) Category() StrategyCategory { return CategoryQuantitative }
+func (s *MomentumFactorStrategy) DescriptionFA() string {
+	return "بازده ۱۲ ساعته قیمت را تقسیم بر ATR(14) محاسبه کرده و رتبه قدرت جهت‌دار مومنتوم تعدیل‌شده به ریسک را برای شکار امواج پرقدرت می‌سنجد."
+}
+func (s *MomentumFactorStrategy) AllowedRegimes() []Regime {
+	return []Regime{RegimeTrendingUp, RegimeTrendingDown, RegimeHighVolatility}
+}
+
+func (s *MomentumFactorStrategy) Evaluate(snapshot *data.DataSnapshot, pa *priceaction.Analysis, regime Regime) StrategyVote {
+	if snapshot == nil {
+		return neutralVote(s, regime, 0, "اسنپ‌شات بازار برای محاسبه فاکتور مومنتوم موجود نیست.")
+	}
+	tfDur := TimeframeDuration(snapshot.Timeframe)
+	if tfDur <= 0 {
+		tfDur = time.Hour
+	}
+	bars12h := int(math.Round(float64(12*time.Hour) / float64(tfDur)))
+	if bars12h < 1 {
+		bars12h = 1
+	}
+
+	minBars := bars12h + 15
+	if minBars < 22 {
+		minBars = 22
+	}
+	candles, ok := snapshotCandles(snapshot, minBars)
+	if !ok {
+		return neutralVote(s, regime, 0, fmt.Sprintf("برای محاسبه بازده ۱۲ ساعته (%d کندل) به حداقل %d کندل نیاز است.", bars12h, minBars))
+	}
+
+	atrSeries := ATRSeries(candles, 14)
+	n := len(candles)
+	atr := atrSeries[n-1]
+	if math.IsNaN(atr) || atr <= 0 {
+		return neutralVote(s, regime, 25, "مقدار ATR(14) برای نرمال‌سازی بازده ۱۲ ساعته معتبر نیست.")
+	}
+
+	baseClose := candles[n-1-bars12h].Close
+	lastClose := candles[n-1].Close
+	if baseClose <= 0 {
+		return neutralVote(s, regime, 20, "قیمت مرجع ۱۲ ساعته نامعتبر است.")
+	}
+
+	ret12h := lastClose - baseClose
+	riskAdj := ret12h / atr
+	absScore := math.Abs(riskAdj)
+
+	// Rank current |Return_12h / ATR| against trailing history.
+	totalComp, belowOrEq := 0, 0
+	for i := bars12h + 14; i < n-1; i++ {
+		if math.IsNaN(atrSeries[i]) || atrSeries[i] <= 0 {
+			continue
+		}
+		histScore := math.Abs((candles[i].Close - candles[i-bars12h].Close) / atrSeries[i])
+		totalComp++
+		if histScore <= absScore {
+			belowOrEq++
+		}
+	}
+	rankPct := 50.0
+	if totalComp > 0 {
+		rankPct = float64(belowOrEq) / float64(totalComp) * 100.0
+	}
+
+	if absScore < 1.5 {
+		return neutralVote(s, regime, 42, fmt.Sprintf(
+			"مومنتوم تعدیل‌شده به ریسک ۱۲ ساعته (%.2f ATR، رتبه %.0f%%) کمتر از آستانه قدرت جهت‌دار ۱.۵ است.",
+			riskAdj, rankPct,
+		))
+	}
+
+	strengthTier := "متوسط رو به بالا"
+	switch {
+	case absScore >= 3.5:
+		strengthTier = "بسیار قوی"
+	case absScore >= 2.2:
+		strengthTier = "قوی"
+	}
+
+	pctChange := (ret12h / baseClose) * 100.0
+	conf := adjustRegimeConfidence(s, regime, 64.0+math.Min(26.0, (absScore-1.5)*7.5+rankPct*0.08))
+	entry := lastClose
+
+	if riskAdj > 0 {
+		sl := boundedSL(entry, entry-1.5*atr, atr, 1.0, 2.2, SignalLong)
+		tp := targetFromRisk(entry, sl, 2.0, SignalLong)
+		return directionalVote(s, regime, SignalLong, conf, entry, sl, tp, fmt.Sprintf(
+			"فاکتور مومنتوم صعودی %s: بازده ۱۲ ساعته %+.2f%% معادل %+.2f ATR (رتبه تاریخی %.0f%%).",
+			strengthTier, pctChange, riskAdj, rankPct,
+		))
+	}
+
+	sl := boundedSL(entry, entry+1.5*atr, atr, 1.0, 2.2, SignalShort)
+	tp := targetFromRisk(entry, sl, 2.0, SignalShort)
+	return directionalVote(s, regime, SignalShort, conf, entry, sl, tp, fmt.Sprintf(
+		"فاکتور مومنتوم نزولی %s: بازده ۱۲ ساعته %+.2f%% معادل %+.2f ATR (رتبه تاریخی %.0f%%).",
+		strengthTier, pctChange, riskAdj, rankPct,
+	))
+}
+
+// 15. correlation_breakdown — Rolling 20-bar Pearson correlation breakdown against BTCUSDT (crypto)
+// or EURUSD=X (Forex/Gold), signaling when correlation drops from > 0.7 to < 0.25.
+type CorrelationBreakdownStrategy struct{}
+
+func (s *CorrelationBreakdownStrategy) ID() string   { return "correlation_breakdown" }
+func (s *CorrelationBreakdownStrategy) Name() string { return "Rolling Pearson Correlation Breakdown" }
+func (s *CorrelationBreakdownStrategy) NameFA() string {
+	return "شکست همبستگی پیرسون (۲۰ کندلی)"
+}
+func (s *CorrelationBreakdownStrategy) Category() StrategyCategory { return CategoryQuantitative }
+func (s *CorrelationBreakdownStrategy) DescriptionFA() string {
+	return "همبستگی غلتان ۲۰ کندلی دارایی با شاخص مرجع (BTCUSDT برای کریپتو و EURUSD=X برای فارکس/طلا) را می‌سنجد و در سقوط همبستگی از بالای ۰.۷ به زیر ۰.۲۵، حرکت مستقل جدید را شکار می‌کند."
+}
+func (s *CorrelationBreakdownStrategy) AllowedRegimes() []Regime {
+	return []Regime{RegimeTrendingUp, RegimeTrendingDown, RegimeRanging, RegimeHighVolatility}
+}
+
+func (s *CorrelationBreakdownStrategy) Evaluate(snapshot *data.DataSnapshot, pa *priceaction.Analysis, regime Regime) StrategyVote {
+	candles, ok := snapshotCandles(snapshot, 42)
+	if !ok {
+		return neutralVote(s, regime, 0, "داده کافی (حداقل ۴۲ کندل) برای محاسبه همبستگی غلتان ۲۰ کندلی موجود نیست.")
+	}
+
+	pair := strings.ToUpper(snapshot.Symbol.ExchangePair)
+	var bench []models.Candle
+	benchName := ""
+	if snapshot.Symbol.AssetClass == models.AssetCrypto {
+		if pair == "BTCUSDT" {
+			return neutralVote(s, regime, 35, "نماد جاری خود بیت‌کوین (BTCUSDT) است و شکست همبستگی نسبت به مرجع برای آن تعریف نمی‌شود.")
+		}
+		bench = snapshot.BTCCandles
+		benchName = "BTCUSDT"
+	} else {
+		if pair == "EURUSD=X" {
+			return neutralVote(s, regime, 35, "نماد جاری خود EURUSD=X است و برای تشخیص شکست همبستگی به دارایی مرجع مجزا نیاز دارد.")
+		}
+		bench = snapshot.EURCandles
+		benchName = "EURUSD=X"
+	}
+
+	if len(bench) < 42 {
+		return neutralVote(s, regime, 25, fmt.Sprintf("داده شاخص مرجع (%s) برای سنجش همبستگی ۲۰ کندلی کافی نیست.", benchName))
+	}
+
+	rA, rB := AlignedReturnPairs(candles, bench)
+	m := len(rA)
+	if m < 40 {
+		return neutralVote(s, regime, 28, fmt.Sprintf("تعداد بازده‌های هم‌زمان‌شده با %s برای دو پنجره ۲۰ کندلی کافی نیست (%d بازده).", benchName, m))
+	}
+
+	currCorr, okCurr := PearsonCorrelation(rA[m-20:m], rB[m-20:m])
+	if !okCurr {
+		return neutralVote(s, regime, 25, "واریانس بازده در پنجره ۲۰ کندلی اخیر برای محاسبه همبستگی پیرسون کافی نیست.")
+	}
+
+	// Scan disjoint prior 20-return windows to detect whether high correlation (> 0.7) preceded this decoupling.
+	priorMaxCorr := -2.0
+	hasPrior := false
+	scanStart := 20
+	if m-45 > scanStart {
+		scanStart = m - 45
+	}
+	for end := scanStart; end <= m-20; end++ {
+		c, okP := PearsonCorrelation(rA[end-20:end], rB[end-20:end])
+		if okP && (!hasPrior || c > priorMaxCorr) {
+			priorMaxCorr = c
+			hasPrior = true
+		}
+	}
+	if !hasPrior {
+		return neutralVote(s, regime, 25, "محاسبه همبستگی قبلی با شاخص مرجع امکان‌پذیر نبود.")
+	}
+
+	if !(priorMaxCorr > 0.70 && currCorr < 0.25) {
+		return neutralVote(s, regime, 42, fmt.Sprintf(
+			"همبستگی ۲۰ کندلی با %s اکنون %.2f (اوج قبلی %.2f) است؛ شرط شکست از >۰.۷۰ به <۰.۲۵ رخ نداده است.",
+			benchName, currCorr, priorMaxCorr,
+		))
+	}
+
+	paVal := snapshotPA(snapshot, pa)
+	atr := snapshotATR(candles, paVal)
+	n := len(candles)
+	last := candles[n-1]
+	lookback := 15
+	if lookback >= n {
+		lookback = n - 1
+	}
+	move := last.Close - candles[n-1-lookback].Close
+	ema20Series := EMACloses(candles, 20)
+	e20 := ema20Series[n-1]
+
+	conf := adjustRegimeConfidence(s, regime, 68.0+math.Min(20.0, (priorMaxCorr-currCorr)*18.0))
+	entry := last.Close
+
+	if move >= 0.75*atr && (math.IsNaN(e20) || last.Close > e20) {
+		sl := boundedSL(entry, entry-1.5*atr, atr, 1.0, 2.5, SignalLong)
+		tp := targetFromRisk(entry, sl, 2.0, SignalLong)
+		return directionalVote(s, regime, SignalLong, conf, entry, sl, tp, fmt.Sprintf(
+			"شکست همبستگی با %s (سقوط از %.2f به %.2f) همراه با حرکت صعودی مستقل قیمت (+%.2f ATR).",
+			benchName, priorMaxCorr, currCorr, move/atr,
+		))
+	}
+
+	if move <= -0.75*atr && (math.IsNaN(e20) || last.Close < e20) {
+		sl := boundedSL(entry, entry+1.5*atr, atr, 1.0, 2.5, SignalShort)
+		tp := targetFromRisk(entry, sl, 2.0, SignalShort)
+		return directionalVote(s, regime, SignalShort, conf, entry, sl, tp, fmt.Sprintf(
+			"شکست همبستگی با %s (سقوط از %.2f به %.2f) همراه با فشار نزولی مستقل قیمت (%.2f ATR).",
+			benchName, priorMaxCorr, currCorr, move/atr,
+		))
+	}
+
+	return neutralVote(s, regime, 48, fmt.Sprintf(
+		"همبستگی با %s از %.2f به %.2f سقوط کرده اما حرکت مستقل جهت‌دار هنوز شکل نگرفته است.",
+		benchName, priorMaxCorr, currCorr,
+	))
+}
+
+// 16. zscore_mean_reversion — Pure statistical Z-Score (Close - SMA(20)) / StdDev(20) mean reversion,
+// strictly gated to ranging / low-volatility regimes.
+type ZScoreMeanReversionStrategy struct{}
+
+func (s *ZScoreMeanReversionStrategy) ID() string   { return "zscore_mean_reversion" }
+func (s *ZScoreMeanReversionStrategy) Name() string { return "Statistical Z-Score Mean Reversion (20)" }
+func (s *ZScoreMeanReversionStrategy) NameFA() string {
+	return "بازگشت آماری به میانگین (Z-Score 20)"
+}
+func (s *ZScoreMeanReversionStrategy) Category() StrategyCategory { return CategoryQuantitative }
+func (s *ZScoreMeanReversionStrategy) DescriptionFA() string {
+	return "فاصله انحراف معیار قیمت از میانگین متحرک ۲۰ کندلی را می‌سنجد و در رژیم رنج و کم‌نوسان، رسیدن Z-Score به نواحی افراطی (<= -2.0 یا >= +2.0) را به سمت میانگین معامله می‌کند."
+}
+func (s *ZScoreMeanReversionStrategy) AllowedRegimes() []Regime {
+	return []Regime{RegimeRanging}
+}
+
+func (s *ZScoreMeanReversionStrategy) Evaluate(snapshot *data.DataSnapshot, pa *priceaction.Analysis, regime Regime) StrategyVote {
+	candles, ok := snapshotCandles(snapshot, 25)
+	if !ok {
+		return neutralVote(s, regime, 0, "داده کافی (حداقل ۲۵ کندل) برای محاسبه Z-Score بیست کندلی موجود نیست.")
+	}
+
+	atrSeries := ATRSeries(candles, 14)
+	atrPct := trailingPercentile(atrSeries, 100)
+	if regime != RegimeRanging {
+		return neutralVote(s, regime, 32, fmt.Sprintf(
+			"استراتژی Z-Score به رژیم رنج/کم‌نوسان محدود است؛ رژیم فعلی (%s) برای بازگشت به میانگین مناسب نیست.",
+			regime,
+		))
+	}
+	n := len(candles)
+	if !math.IsNaN(atrSeries[n-1]) && atrPct >= 60.0 {
+		return neutralVote(s, regime, 35, fmt.Sprintf(
+			"نوسان بازار در محدوده بالا است (صدک ATR=%.0f%% >= ۶۰%%)؛ ورود بازگشت به میانگین Z-Score فیلتر شد.",
+			atrPct,
+		))
+	}
+
+	sma, stdDev, okStats := SMAStdDev(candles, 20)
+	if !okStats || stdDev <= 0 {
+		return neutralVote(s, regime, 25, "انحراف معیار ۲۰ کندلی صفر است و Z-Score قابل اتکا نیست.")
+	}
+
+	last := candles[n-1]
+	z := (last.Close - sma) / stdDev
+	paVal := snapshotPA(snapshot, pa)
+	atr := snapshotATR(candles, paVal)
+
+	if z <= -2.0 {
+		conf := adjustRegimeConfidence(s, regime, 68.0+math.Min(22.0, (math.Abs(z)-2.0)*12.0))
+		entry := last.Close
+		sl := boundedSL(entry, entry-math.Max(1.0*stdDev, 0.9*atr), atr, 0.8, 2.0, SignalLong)
+		tp := sma
+		if entry-sl > 0 && (tp-entry)/(entry-sl) < 2.0 {
+			tp = targetFromRisk(entry, sl, 2.0, SignalLong)
+		}
+		return directionalVote(s, regime, SignalLong, conf, entry, sl, tp, fmt.Sprintf(
+			"انحراف افراطی منفی Z-Score=%.2f (<= -2.0) نسبت به SMA(20)=%.4g در رژیم رنج (صدک ATR=%.0f%%).",
+			z, sma, atrPct,
+		))
+	}
+
+	if z >= 2.0 {
+		conf := adjustRegimeConfidence(s, regime, 68.0+math.Min(22.0, (math.Abs(z)-2.0)*12.0))
+		entry := last.Close
+		sl := boundedSL(entry, entry+math.Max(1.0*stdDev, 0.9*atr), atr, 0.8, 2.0, SignalShort)
+		tp := sma
+		if sl-entry > 0 && (entry-tp)/(sl-entry) < 2.0 {
+			tp = targetFromRisk(entry, sl, 2.0, SignalShort)
+		}
+		return directionalVote(s, regime, SignalShort, conf, entry, sl, tp, fmt.Sprintf(
+			"انحراف افراطی مثبت Z-Score=+%.2f (>= +2.0) نسبت به SMA(20)=%.4g در رژیم رنج (صدک ATR=%.0f%%).",
+			z, sma, atrPct,
+		))
+	}
+
+	return neutralVote(s, regime, 44, fmt.Sprintf(
+		"آمار Z-Score(20)=%.2f در محدوده نرمال نسبت به میانگین %.4g است و به حد افراطی ۲± نرسیده است.",
+		z, sma,
+	))
 }

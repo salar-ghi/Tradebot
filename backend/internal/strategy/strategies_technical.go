@@ -124,7 +124,7 @@ func (s *RSIMeanReversionStrategy) NameFA() string {
 }
 func (s *RSIMeanReversionStrategy) Category() StrategyCategory { return CategoryTechnical }
 func (s *RSIMeanReversionStrategy) DescriptionFA() string {
-	return "وضعیت‌های اشباع خرید و اشباع فروش RSI(14) را در مجاورت نواحی حمایت و مقاومت تحلیل می‌کند تا نقاط بازگشت قیمت را شکار کند."
+	return "وضعیت‌های اشباع خرید و اشباع فروش RSI(14) را صرفاً در شرایط کم‌نوسانی (صدک ATR زیر ۵۰٪ یا پهنای بولینگر کمتر از میانه ۵۰ کندلی) و مجاورت حمایت/مقاومت تحلیل می‌کند."
 }
 func (s *RSIMeanReversionStrategy) AllowedRegimes() []Regime {
 	return []Regime{RegimeRanging, RegimeTrendingUp, RegimeTrendingDown}
@@ -144,6 +144,22 @@ func (s *RSIMeanReversionStrategy) Evaluate(snapshot *data.DataSnapshot, pa *pri
 		return neutralVote(s, regime, 0, "مقدار RSI(14) هنوز پایدار نشده است.")
 	}
 
+	// Explicit Low-Volatility Filter: ATR(14) percentile < 50% OR Bollinger width < 50-bar median.
+	atrSeries := ATRSeries(candles, 14)
+	atrPct := trailingPercentile(atrSeries, 100)
+	bwSeries := BollingerBandwidthSeries(candles, 20, 2.0)
+	currBW := bwSeries[n-1]
+	medBW, hasMedBW := MedianValid(bwSeries, 50)
+	lowATR := !math.IsNaN(atrSeries[n-1]) && atrPct < 50.0
+	lowBB := hasMedBW && !math.IsNaN(currBW) && currBW < medBW
+
+	if !lowATR && !lowBB {
+		return neutralVote(s, regime, 35, fmt.Sprintf(
+			"نوسان بازار برای بازگشت به میانگین RSI(14)=%.1f بالاست (صدک ATR=%.0f%% >= ۵۰%% و پهنای بولینگر پایین‌تر از میانه ۵۰ کندلی نیست)؛ معامله فیلتر شد.",
+			currRSI, atrPct,
+		))
+	}
+
 	paVal := snapshotPA(snapshot, pa)
 	atr := snapshotATR(candles, paVal)
 
@@ -159,13 +175,18 @@ func (s *RSIMeanReversionStrategy) Evaluate(snapshot *data.DataSnapshot, pa *pri
 	overboughtTrigger := (currRSI >= 70 || (prevRSI >= 66 && currRSI < prevRSI && currRSI >= 56)) &&
 		bearRejection && (nearResistance != nil || regime == RegimeRanging || currRSI >= 74)
 
+	volNote := fmt.Sprintf("تایید کم‌نوسانی (صدک ATR=%.0f%%)", atrPct)
+	if !lowATR && lowBB {
+		volNote = "تایید کم‌نوسانی (پهنای بولینگر زیر میانه ۵۰ کندلی)"
+	}
+
 	if oversoldTrigger {
-		conf := 64.0
-		reason := fmt.Sprintf("اشباع فروش در RSI(14)=%.1f با نشانه برگشت صعودی", currRSI)
+		conf := 66.0
+		reason := fmt.Sprintf("اشباع فروش RSI(14)=%.1f با برگشت صعودی و %s", currRSI, volNote)
 		rawSL := recentExtremum(candles, 5, true) - 0.35*atr
 		if nearSupport != nil {
 			conf += 14.0
-			reason += fmt.Sprintf(" در مجاورت ناحیه حمایت %.4g", nearSupport.Price)
+			reason += fmt.Sprintf(" در مجاورت حمایت %.4g", nearSupport.Price)
 			rawSL = math.Min(rawSL, nearSupport.Bottom-0.3*atr)
 		}
 		if regime == RegimeRanging {
@@ -182,12 +203,12 @@ func (s *RSIMeanReversionStrategy) Evaluate(snapshot *data.DataSnapshot, pa *pri
 	}
 
 	if overboughtTrigger {
-		conf := 64.0
-		reason := fmt.Sprintf("اشباع خرید در RSI(14)=%.1f با واکنش برگشتی نزولی", currRSI)
+		conf := 66.0
+		reason := fmt.Sprintf("اشباع خرید RSI(14)=%.1f با واکنش نزولی و %s", currRSI, volNote)
 		rawSL := recentExtremum(candles, 5, false) + 0.35*atr
 		if nearResistance != nil {
 			conf += 14.0
-			reason += fmt.Sprintf(" در مجاورت ناحیه مقاومت %.4g", nearResistance.Price)
+			reason += fmt.Sprintf(" در مجاورت مقاومت %.4g", nearResistance.Price)
 			rawSL = math.Max(rawSL, nearResistance.Top+0.3*atr)
 		}
 		if regime == RegimeRanging {
@@ -203,7 +224,7 @@ func (s *RSIMeanReversionStrategy) Evaluate(snapshot *data.DataSnapshot, pa *pri
 		return directionalVote(s, regime, SignalShort, conf, entry, sl, tp, reason)
 	}
 
-	return neutralVote(s, regime, 45, fmt.Sprintf("اندیکاتور RSI(14)=%.1f در ناحیه متعادل قرار دارد و اشباع خرید/فروش در سطح کلیدی تایید نشد.", currRSI))
+	return neutralVote(s, regime, 45, fmt.Sprintf("اندیکاتور RSI(14)=%.1f در ناحیه متعادل است (%s)؛ اشباع خرید/فروش ثبت نشد.", currRSI, volNote))
 }
 
 // 3. donchian_breakout — 20-period Donchian Channel breakout.
@@ -483,4 +504,131 @@ func recentExtremum(candles []models.Candle, bars int, findLow bool) float64 {
 		}
 	}
 	return val
+}
+
+// 11. mtf_ema_alignment — Multi-Timeframe EMA(20/50) alignment across current timeframe and HTFCandles.
+type MTFEMAAlignmentStrategy struct{}
+
+func (s *MTFEMAAlignmentStrategy) ID() string   { return "mtf_ema_alignment" }
+func (s *MTFEMAAlignmentStrategy) Name() string { return "Multi-Timeframe EMA Alignment (20/50)" }
+func (s *MTFEMAAlignmentStrategy) NameFA() string {
+	return "هم‌راستایی EMA چندتایم‌فریمی (20/50)"
+}
+func (s *MTFEMAAlignmentStrategy) Category() StrategyCategory { return CategoryTechnical }
+func (s *MTFEMAAlignmentStrategy) DescriptionFA() string {
+	return "هم‌جهتی میانگین‌های متحرک نمایی ۲۰ و ۵۰ را به‌صورت هم‌زمان در تایم‌فریم جاری و تایم‌فریم بالاتر (HTF) بررسی می‌کند و فقط در صورت توافق هر دو تایم‌فریم سیگنال صادر می‌کند."
+}
+func (s *MTFEMAAlignmentStrategy) AllowedRegimes() []Regime {
+	return []Regime{RegimeTrendingUp, RegimeTrendingDown}
+}
+
+func (s *MTFEMAAlignmentStrategy) Evaluate(snapshot *data.DataSnapshot, pa *priceaction.Analysis, regime Regime) StrategyVote {
+	candles, ok := snapshotCandles(snapshot, 52)
+	if !ok {
+		return neutralVote(s, regime, 0, "داده کافی (حداقل ۵۲ کندل) در تایم‌فریم جاری برای محاسبه EMA(20/50) موجود نیست.")
+	}
+	if len(snapshot.HTFCandles) < 50 {
+		return neutralVote(s, regime, 28, "داده‌های تایم‌فریم بالاتر (HTFCandles، حداقل ۵۰ کندل) برای بررسی هم‌راستایی چندتایم‌فریمی در دسترس نیست.")
+	}
+
+	n := len(candles)
+	ltfEMA20 := EMACloses(candles, 20)
+	ltfEMA50 := EMACloses(candles, 50)
+	l20, l50 := ltfEMA20[n-1], ltfEMA50[n-1]
+	l50Prev := ltfEMA50[n-2]
+	lastClose := candles[n-1].Close
+
+	htf := snapshot.HTFCandles
+	hn := len(htf)
+	htfEMA20 := EMACloses(htf, 20)
+	htfEMA50 := EMACloses(htf, 50)
+	h20, h50 := htfEMA20[hn-1], htfEMA50[hn-1]
+	h50Prev := htfEMA50[hn-2]
+	htfClose := htf[hn-1].Close
+
+	if math.IsNaN(l20) || math.IsNaN(l50) || math.IsNaN(h20) || math.IsNaN(h50) {
+		return neutralVote(s, regime, 30, "مقادیر EMA(20/50) در یکی از تایم‌فریم‌ها هنوز پایدار نشده است.")
+	}
+
+	ltfTF := snapshot.Timeframe
+	if ltfTF == "" {
+		ltfTF = "جاری"
+	}
+	htfTF := snapshot.HTFTimeframe
+	if htfTF == "" {
+		htfTF = "HTF"
+	}
+
+	ltfBull := lastClose > l20 && l20 > l50
+	ltfBear := lastClose < l20 && l20 < l50
+	htfBull := htfClose > h20 && h20 > h50
+	htfBear := htfClose < h20 && h20 < h50
+
+	paVal := snapshotPA(snapshot, pa)
+	atr := snapshotATR(candles, paVal)
+
+	if ltfBull && htfBull {
+		conf := 72.0
+		if !math.IsNaN(l50Prev) && l50 > l50Prev {
+			conf += 6.0
+		}
+		if !math.IsNaN(h50Prev) && h50 > h50Prev {
+			conf += 6.0
+		}
+		if atr > 0 {
+			spreadBonus := math.Min(6.0, ((l20-l50)/atr)*2.0)
+			if spreadBonus > 0 {
+				conf += spreadBonus
+			}
+		}
+		conf = adjustRegimeConfidence(s, regime, conf)
+		entry := lastClose
+		sl := boundedSL(entry, l50-0.5*atr, atr, 1.0, 2.5, SignalLong)
+		tp := targetFromRisk(entry, sl, 2.2, SignalLong)
+		reason := fmt.Sprintf(
+			"هم‌راستایی کامل صعودی EMA(20/50) در تایم %s (EMA20=%.4g > EMA50=%.4g) و تایم بالاتر %s (EMA20=%.4g > EMA50=%.4g).",
+			ltfTF, l20, l50, htfTF, h20, h50,
+		)
+		return directionalVote(s, regime, SignalLong, conf, entry, sl, tp, reason)
+	}
+
+	if ltfBear && htfBear {
+		conf := 72.0
+		if !math.IsNaN(l50Prev) && l50 < l50Prev {
+			conf += 6.0
+		}
+		if !math.IsNaN(h50Prev) && h50 < h50Prev {
+			conf += 6.0
+		}
+		if atr > 0 {
+			spreadBonus := math.Min(6.0, ((l50-l20)/atr)*2.0)
+			if spreadBonus > 0 {
+				conf += spreadBonus
+			}
+		}
+		conf = adjustRegimeConfidence(s, regime, conf)
+		entry := lastClose
+		sl := boundedSL(entry, l50+0.5*atr, atr, 1.0, 2.5, SignalShort)
+		tp := targetFromRisk(entry, sl, 2.2, SignalShort)
+		reason := fmt.Sprintf(
+			"هم‌راستایی کامل نزولی EMA(20/50) در تایم %s (EMA20=%.4g < EMA50=%.4g) و تایم بالاتر %s (EMA20=%.4g < EMA50=%.4g).",
+			ltfTF, l20, l50, htfTF, h20, h50,
+		)
+		return directionalVote(s, regime, SignalShort, conf, entry, sl, tp, reason)
+	}
+
+	return neutralVote(s, regime, 40, fmt.Sprintf(
+		"توافق چندتایم‌فریمی EMA(20/50) بین تایم %s (%s) و تایم بالاتر %s (%s) برقرار نیست.",
+		ltfTF, emaSideLabel(ltfBull, ltfBear), htfTF, emaSideLabel(htfBull, htfBear),
+	))
+}
+
+func emaSideLabel(bull, bear bool) string {
+	if bull {
+		return "صعودی"
+	}
+	if bear {
+		return "نزولی"
+	}
+	return "خنثی"
 }

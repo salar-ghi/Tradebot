@@ -54,8 +54,8 @@ func makeUptrendSeries(n int, start time.Time, base, step, vol float64) []models
 
 func TestPluggableStrategies_MetadataAndCategories(t *testing.T) {
 	all := AllPluggableStrategies()
-	if len(all) != 10 {
-		t.Fatalf("expected 10 pluggable strategies, got %d", len(all))
+	if len(all) != 16 {
+		t.Fatalf("expected 16 pluggable strategies, got %d", len(all))
 	}
 
 	expectedIDs := []string{
@@ -64,11 +64,17 @@ func TestPluggableStrategies_MetadataAndCategories(t *testing.T) {
 		"donchian_breakout",
 		"bollinger_squeeze",
 		"vwap_reversion",
+		"mtf_ema_alignment",
 		"macro_news_filter",
 		"macro_trend_bias",
+		"inflation_trend_bias",
 		"volatility_regime_break",
 		"market_structure_ob_fvg",
+		"momentum_factor",
+		"correlation_breakdown",
+		"zscore_mean_reversion",
 		"funding_oi_sentiment",
+		"onchain_activity_spike",
 	}
 
 	seen := map[string]bool{}
@@ -93,7 +99,7 @@ func TestPluggableStrategies_MetadataAndCategories(t *testing.T) {
 			t.Fatalf("missing expected strategy %q", id)
 		}
 	}
-	if counts[CategoryTechnical] != 5 || counts[CategoryFundamental] != 2 || counts[CategoryQuantitative] != 2 || counts[CategoryOnChain] != 1 {
+	if counts[CategoryTechnical] != 6 || counts[CategoryFundamental] != 3 || counts[CategoryQuantitative] != 5 || counts[CategoryOnChain] != 2 {
 		t.Fatalf("unexpected category distribution: %+v", counts)
 	}
 }
@@ -118,12 +124,24 @@ func TestTechnicalStrategies_StatelessVotes(t *testing.T) {
 		}
 	})
 
-	// 2. rsi_mean_reversion: sharp drop into support -> RSI oversold + bullish rejection.
+	// 2. rsi_mean_reversion:
+	//    (a) High-volatility sharp crash must be blocked (NEUTRAL) by the low-volatility filter.
+	//    (b) Low-volatility gentle drift into oversold RSI near support emits LONG.
 	t.Run("rsi_mean_reversion", func(t *testing.T) {
-		candles := makeFlatCandles(20, base, 100.0, 1000)
+		s, _ := LookupPluggableStrategy("rsi_mean_reversion")
+		pa := &priceaction.Analysis{
+			Bias: priceaction.DirectionNeutral,
+			ATR:  2.0,
+			SRZones: []priceaction.SRZone{
+				{Kind: "support", Price: 79.0, Bottom: 78.2, Top: 79.8, Touches: 3},
+			},
+		}
+
+		// (a) High volatility: flat base then sudden 2.5/bar crash spikes ATR percentile > 50%.
+		highVol := makeFlatCandles(20, base, 100.0, 1000)
 		for i := 0; i < 8; i++ {
 			c := 98.0 - float64(i)*2.5
-			candles = append(candles, models.Candle{
+			highVol = append(highVol, models.Candle{
 				Timeframe: "1h",
 				OpenTime:  base.Add(time.Duration(20+i) * time.Hour),
 				Open:      c + 1.5,
@@ -133,8 +151,7 @@ func TestTechnicalStrategies_StatelessVotes(t *testing.T) {
 				Volume:    1200,
 			})
 		}
-		// Bounce bar right off support.
-		candles = append(candles, models.Candle{
+		highVol = append(highVol, models.Candle{
 			Timeframe: "1h",
 			OpenTime:  base.Add(28 * time.Hour),
 			Open:      79.5,
@@ -143,22 +160,69 @@ func TestTechnicalStrategies_StatelessVotes(t *testing.T) {
 			Close:     81.0,
 			Volume:    1800,
 		})
-		snap := &data.DataSnapshot{
+		highVolVote := s.Evaluate(&data.DataSnapshot{
 			Symbol:    models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
 			Timeframe: "1h",
-			Candles:   candles,
+			Candles:   highVol,
+		}, pa, RegimeRanging)
+		if highVolVote.Signal != SignalNeutral {
+			t.Fatalf("expected NEUTRAL from rsi_mean_reversion high-volatility filter, got %+v", highVolVote)
 		}
-		pa := &priceaction.Analysis{
+
+		// (b) Low volatility: earlier wide-wick bars establish high historical ATR percentile
+		// while closes oscillate tightly around 100.0; then 16 calm small-range down bars drive RSI(14) < 30.
+		lowVol := make([]models.Candle, 0, 75)
+		for i := 0; i < 55; i++ {
+			delta := 0.04
+			if i%2 == 1 {
+				delta = -0.04
+			}
+			lowVol = append(lowVol, models.Candle{
+				Timeframe: "1h",
+				OpenTime:  base.Add(time.Duration(i) * time.Hour),
+				Open:      100.0 - delta,
+				High:      104.5,
+				Low:       95.5,
+				Close:     100.0 + delta,
+				Volume:    1000,
+			})
+		}
+		for i := 0; i < 16; i++ {
+			c := 99.6 - float64(i)*0.45
+			lowVol = append(lowVol, models.Candle{
+				Timeframe: "1h",
+				OpenTime:  base.Add(time.Duration(55+i) * time.Hour),
+				Open:      c + 0.25,
+				High:      c + 0.35,
+				Low:       c - 0.10,
+				Close:     c,
+				Volume:    950,
+			})
+		}
+		lastC := lowVol[len(lowVol)-1].Close
+		lowVol = append(lowVol, models.Candle{
+			Timeframe: "1h",
+			OpenTime:  base.Add(71 * time.Hour),
+			Open:      lastC - 0.02,
+			High:      lastC + 0.20,
+			Low:       lastC - 0.15,
+			Close:     lastC + 0.10,
+			Volume:    1300,
+		})
+		lowVolPA := &priceaction.Analysis{
 			Bias: priceaction.DirectionNeutral,
-			ATR:  2.0,
+			ATR:  0.6,
 			SRZones: []priceaction.SRZone{
-				{Kind: "support", Price: 79.0, Bottom: 78.2, Top: 79.8, Touches: 3},
+				{Kind: "support", Price: lastC - 0.15, Bottom: lastC - 0.4, Top: lastC + 0.1, Touches: 3},
 			},
 		}
-		s, _ := LookupPluggableStrategy("rsi_mean_reversion")
-		vote := s.Evaluate(snap, pa, RegimeRanging)
-		if vote.Signal != SignalLong || vote.Confidence <= 0 || vote.ReasonFA == "" {
-			t.Fatalf("expected LONG rsi_mean_reversion vote, got %+v", vote)
+		lowVolVote := s.Evaluate(&data.DataSnapshot{
+			Symbol:    models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
+			Timeframe: "1h",
+			Candles:   lowVol,
+		}, lowVolPA, RegimeRanging)
+		if lowVolVote.Signal != SignalLong || lowVolVote.Confidence <= 0 || lowVolVote.ReasonFA == "" {
+			t.Fatalf("expected LONG rsi_mean_reversion vote in low volatility, got %+v", lowVolVote)
 		}
 	})
 
@@ -323,20 +387,52 @@ func TestFundamentalQuantOnChainStrategies(t *testing.T) {
 		}
 	})
 
-	// 7. macro_trend_bias: Gold bullish HTF highlights DXY weakness.
+	// 7. macro_trend_bias: Gold & Forex use real DX-Y.NYB DXY trend from DataSnapshot.
 	t.Run("macro_trend_bias", func(t *testing.T) {
 		s, _ := LookupPluggableStrategy("macro_trend_bias")
-		snap := &data.DataSnapshot{
+		dxyDown := makeUptrendSeries(55, base.Add(-55*time.Hour), 108.0, -0.15, 0)
+		dxyUp := makeUptrendSeries(55, base.Add(-55*time.Hour), 98.0, 0.15, 0)
+
+		weakDXYSnap := &data.DataSnapshot{
 			Symbol:       models.Symbol{ExchangePair: "GC=F", AssetClass: models.AssetForex},
 			Timeframe:    "1h",
 			HTFTimeframe: "1d",
 			CapturedAt:   base,
 			Candles:      upCandles,
 			HTFCandles:   htfUp,
+			DXYCandles:   dxyDown,
 		}
-		vote := s.Evaluate(snap, nil, RegimeTrendingUp)
-		if vote.Signal != SignalLong || !strings.Contains(vote.ReasonFA, "DXY") {
-			t.Fatalf("expected LONG macro_trend_bias mentioning DXY, got %+v", vote)
+		longVote := s.Evaluate(weakDXYSnap, nil, RegimeTrendingUp)
+		if longVote.Signal != SignalLong || !strings.Contains(longVote.ReasonFA, "DX-Y.NYB") {
+			t.Fatalf("expected LONG macro_trend_bias on weak DX-Y.NYB, got %+v", longVote)
+		}
+
+		strongDXYSnap := &data.DataSnapshot{
+			Symbol:       models.Symbol{ExchangePair: "EURUSD=X", AssetClass: models.AssetForex},
+			Timeframe:    "1h",
+			HTFTimeframe: "1d",
+			CapturedAt:   base,
+			Candles:      upCandles,
+			HTFCandles:   htfUp,
+			DXYCandles:   dxyUp,
+		}
+		shortVote := s.Evaluate(strongDXYSnap, nil, RegimeTrendingDown)
+		if shortVote.Signal != SignalShort || !strings.Contains(shortVote.ReasonFA, "DX-Y.NYB") {
+			t.Fatalf("expected SHORT macro_trend_bias on strong DX-Y.NYB for EURUSD=X, got %+v", shortVote)
+		}
+
+		usdjpySnap := &data.DataSnapshot{
+			Symbol:       models.Symbol{ExchangePair: "USDJPY=X", AssetClass: models.AssetForex},
+			Timeframe:    "1h",
+			HTFTimeframe: "1d",
+			CapturedAt:   base,
+			Candles:      upCandles,
+			HTFCandles:   htfUp,
+			DXYCandles:   dxyUp,
+		}
+		jpyLong := s.Evaluate(usdjpySnap, nil, RegimeTrendingUp)
+		if jpyLong.Signal != SignalLong {
+			t.Fatalf("expected LONG macro_trend_bias on strong DXY for USDJPY=X, got %+v", jpyLong)
 		}
 	})
 
@@ -466,6 +562,242 @@ func TestFundamentalQuantOnChainStrategies(t *testing.T) {
 		}
 	})
 
+	// 11. mtf_ema_alignment: EMA(20/50) alignment required across BOTH current TF and HTF.
+	t.Run("mtf_ema_alignment", func(t *testing.T) {
+		s, _ := LookupPluggableStrategy("mtf_ema_alignment")
+		ltfUp := makeUptrendSeries(60, base.Add(-60*time.Hour), 100.0, 1.0, 1200)
+		htfUp60 := makeUptrendSeries(60, base.Add(-60*4*time.Hour), 100.0, 2.0, 5000)
+		htfDown60 := makeUptrendSeries(60, base.Add(-60*4*time.Hour), 240.0, -2.0, 5000)
+
+		aligned := s.Evaluate(&data.DataSnapshot{
+			Symbol:       models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
+			Timeframe:    "1h",
+			HTFTimeframe: "4h",
+			Candles:      ltfUp,
+			HTFCandles:   htfUp60,
+		}, nil, RegimeTrendingUp)
+		if aligned.Signal != SignalLong || aligned.ExpectedRR < 2.0 {
+			t.Fatalf("expected LONG mtf_ema_alignment when 1h and 4h EMAs agree, got %+v", aligned)
+		}
+
+		conflict := s.Evaluate(&data.DataSnapshot{
+			Symbol:       models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
+			Timeframe:    "1h",
+			HTFTimeframe: "4h",
+			Candles:      ltfUp,
+			HTFCandles:   htfDown60,
+		}, nil, RegimeTrendingUp)
+		if conflict.Signal != SignalNeutral {
+			t.Fatalf("expected NEUTRAL mtf_ema_alignment when 1h and 4h conflict, got %+v", conflict)
+		}
+	})
+
+	// 12. inflation_trend_bias: Gold (GC=F) + Oil (CL=F) + inflation calendar events.
+	t.Run("inflation_trend_bias", func(t *testing.T) {
+		s, _ := LookupPluggableStrategy("inflation_trend_bias")
+		goldUp := makeUptrendSeries(55, base.Add(-55*time.Hour), 2500.0, 3.0, 1000)
+		oilUp := makeUptrendSeries(55, base.Add(-55*time.Hour), 70.0, 0.4, 1500)
+		goldDown := makeUptrendSeries(55, base.Add(-55*time.Hour), 2700.0, -3.0, 1000)
+
+		bullVote := s.Evaluate(&data.DataSnapshot{
+			Symbol:      models.Symbol{ExchangePair: "GC=F", AssetClass: models.AssetForex},
+			Timeframe:   "1h",
+			CapturedAt:  base,
+			Candles:     goldUp,
+			GoldCandles: goldUp,
+			OilCandles:  oilUp,
+			MacroEvents: []models.EconomicEvent{
+				{Title: "US CPI YoY", Currency: "USD", Impact: "HIGH", EventTime: base.Add(3 * time.Hour)},
+			},
+		}, nil, RegimeTrendingUp)
+		if bullVote.Signal != SignalLong || bullVote.ExpectedRR < 2.0 {
+			t.Fatalf("expected LONG inflation_trend_bias on Gold+Oil uptrend, got %+v", bullVote)
+		}
+
+		blackoutVote := s.Evaluate(&data.DataSnapshot{
+			Symbol:      models.Symbol{ExchangePair: "GC=F", AssetClass: models.AssetForex},
+			Timeframe:   "1h",
+			CapturedAt:  base,
+			Candles:     goldUp,
+			GoldCandles: goldUp,
+			OilCandles:  oilUp,
+			MacroEvents: []models.EconomicEvent{
+				{Title: "US CPI YoY", Currency: "USD", Impact: "HIGH", EventTime: base.Add(10 * time.Minute)},
+			},
+		}, nil, RegimeTrendingUp)
+		if blackoutVote.Signal != SignalNeutral {
+			t.Fatalf("expected NEUTRAL inflation_trend_bias during CPI blackout, got %+v", blackoutVote)
+		}
+
+		divergeVote := s.Evaluate(&data.DataSnapshot{
+			Symbol:      models.Symbol{ExchangePair: "BTCUSDT", AssetClass: models.AssetCrypto},
+			Timeframe:   "1h",
+			CapturedAt:  base,
+			Candles:     upCandles,
+			GoldCandles: goldDown,
+			OilCandles:  oilUp,
+		}, nil, RegimeRanging)
+		if divergeVote.Signal != SignalNeutral {
+			t.Fatalf("expected NEUTRAL inflation_trend_bias when Gold and Oil diverge, got %+v", divergeVote)
+		}
+	})
+
+	// 13. onchain_activity_spike: crypto volume Z-score >= 2.0 + OI + Volume/MCap turnover velocity.
+	t.Run("onchain_activity_spike", func(t *testing.T) {
+		s, _ := LookupPluggableStrategy("onchain_activity_spike")
+		spikeCandles := makeFlatCandles(30, base.Add(-30*time.Hour), 100.0, 1000)
+		// Last bar has 5x volume spike + strong bullish institutional close near high.
+		spikeCandles[len(spikeCandles)-1] = models.Candle{
+			Timeframe: "1h",
+			OpenTime:  base.Add(-time.Hour),
+			Open:      100.0,
+			High:      103.5,
+			Low:       99.8,
+			Close:     103.2,
+			Volume:    6500,
+		}
+		oi := 2400000.0
+		turnover := 0.14
+		accVote := s.Evaluate(&data.DataSnapshot{
+			Symbol:               models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
+			Timeframe:            "1h",
+			Candles:              spikeCandles,
+			OpenInterest:         &oi,
+			VolumeMarketCapRatio: &turnover,
+		}, nil, RegimeTrendingUp)
+		if accVote.Signal != SignalLong || !strings.Contains(accVote.ReasonFA, "Turnover") {
+			t.Fatalf("expected LONG accumulation onchain_activity_spike vote, got %+v", accVote)
+		}
+
+		fxVote := s.Evaluate(&data.DataSnapshot{
+			Symbol:    models.Symbol{ExchangePair: "EURUSD=X", AssetClass: models.AssetForex},
+			Timeframe: "1h",
+			Candles:   spikeCandles,
+		}, nil, RegimeRanging)
+		if fxVote.Signal != SignalNeutral || fxVote.Confidence != 0 {
+			t.Fatalf("expected NEUTRAL 0 conf for Forex in onchain_activity_spike, got %+v", fxVote)
+		}
+	})
+
+	// 14. momentum_factor: 12h risk-adjusted return (Return_12h / ATR).
+	t.Run("momentum_factor", func(t *testing.T) {
+		s, _ := LookupPluggableStrategy("momentum_factor")
+		candles := makeUptrendSeries(40, base.Add(-40*time.Hour), 100.0, 1.2, 1200)
+		vote := s.Evaluate(&data.DataSnapshot{
+			Symbol:    models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
+			Timeframe: "1h",
+			Candles:   candles,
+		}, nil, RegimeTrendingUp)
+		if vote.Signal != SignalLong || vote.ExpectedRR < 2.0 {
+			t.Fatalf("expected LONG momentum_factor vote on 12h uptrend, got %+v", vote)
+		}
+
+		flat := makeFlatCandles(40, base.Add(-40*time.Hour), 100.0, 1000)
+		flatVote := s.Evaluate(&data.DataSnapshot{
+			Symbol:    models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
+			Timeframe: "1h",
+			Candles:   flat,
+		}, nil, RegimeRanging)
+		if flatVote.Signal != SignalNeutral {
+			t.Fatalf("expected NEUTRAL momentum_factor vote on flat series, got %+v", flatVote)
+		}
+	})
+
+	// 15. correlation_breakdown: Pearson correlation drops from > 0.7 to < 0.25 vs BTCUSDT.
+	t.Run("correlation_breakdown", func(t *testing.T) {
+		s, _ := LookupPluggableStrategy("correlation_breakdown")
+		const total = 50
+		sol := make([]models.Candle, total)
+		btc := make([]models.Candle, total)
+		solPrice := 100.0
+		btcPrice := 50000.0
+		for i := 0; i < total; i++ {
+			ts := base.Add(time.Duration(i-total) * time.Hour)
+			var rSol, rBtc float64
+			if i < 28 {
+				// Strongly positively correlated oscillating moves (r > 0.90).
+				step := 0.015
+				if i%2 == 1 {
+					step = -0.011
+				}
+				rSol = step
+				rBtc = step * 0.9
+			} else {
+				// Decoupled regime: SOL breaks upward smoothly while BTC alternates orthogonal moves (~0 corr).
+				idx := i - 28
+				if idx%2 == 0 {
+					rSol = 0.012
+				} else {
+					rSol = 0.004
+				}
+				switch idx % 4 {
+				case 0, 1:
+					rBtc = 0.008
+				default:
+					rBtc = -0.008
+				}
+			}
+			prevSol := solPrice
+			prevBtc := btcPrice
+			solPrice = solPrice * (1.0 + rSol)
+			btcPrice = btcPrice * (1.0 + rBtc)
+			sol[i] = models.Candle{
+				Timeframe: "1h", OpenTime: ts,
+				Open: prevSol, High: maxFloat(prevSol, solPrice) * 1.002, Low: minFloat(prevSol, solPrice) * 0.998, Close: solPrice, Volume: 1500,
+			}
+			btc[i] = models.Candle{
+				Timeframe: "1h", OpenTime: ts,
+				Open: prevBtc, High: maxFloat(prevBtc, btcPrice) * 1.002, Low: minFloat(prevBtc, btcPrice) * 0.998, Close: btcPrice, Volume: 5000,
+			}
+		}
+
+		decoupledVote := s.Evaluate(&data.DataSnapshot{
+			Symbol:     models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
+			Timeframe:  "1h",
+			Candles:    sol,
+			BTCCandles: btc,
+		}, nil, RegimeTrendingUp)
+		if decoupledVote.Signal != SignalLong || decoupledVote.ExpectedRR < 2.0 {
+			t.Fatalf("expected LONG correlation_breakdown vote on >0.7 to <0.25 decoupling, got %+v", decoupledVote)
+		}
+	})
+
+	// 16. zscore_mean_reversion: Z <= -2.0 -> LONG only in RegimeRanging/low-vol, blocked in Trending.
+	t.Run("zscore_mean_reversion", func(t *testing.T) {
+		s, _ := LookupPluggableStrategy("zscore_mean_reversion")
+		candles := makeFlatCandles(29, base.Add(-30*time.Hour), 100.0, 1000)
+		// Sharp deviation below SMA(20) while keeping ATR(14) percentile moderate via earlier volatility.
+		candles = append(candles, models.Candle{
+			Timeframe: "1h",
+			OpenTime:  base.Add(-time.Hour),
+			Open:      100.0,
+			High:      100.1,
+			Low:       96.5,
+			Close:     96.8,
+			Volume:    1400,
+		})
+		snap := &data.DataSnapshot{
+			Symbol:    models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto},
+			Timeframe: "1h",
+			Candles:   candles,
+		}
+		// Give earlier wider range so ATR(14) percentile on bar 29 isn't spiking >= 60%, OR test with low ATR%:
+		for i := 0; i < 15; i++ {
+			snap.Candles[i].High = 104.5
+			snap.Candles[i].Low = 95.5
+		}
+
+		rangingVote := s.Evaluate(snap, nil, RegimeRanging)
+		if rangingVote.Signal != SignalLong || rangingVote.ExpectedRR < 2.0 {
+			t.Fatalf("expected LONG zscore_mean_reversion in RegimeRanging, got %+v", rangingVote)
+		}
+
+		trendingBlocked := s.Evaluate(snap, nil, RegimeTrendingUp)
+		if trendingBlocked.Signal != SignalNeutral {
+			t.Fatalf("expected NEUTRAL zscore_mean_reversion when regime=TRENDING_UP, got %+v", trendingBlocked)
+		}
+	})
+
 	// EvaluateAll integration check.
 	regRes := ClassifyRegime(upCandles)
 	pa := priceaction.AnalyzeDefault(upCandles, "1h")
@@ -477,7 +809,21 @@ func TestFundamentalQuantOnChainStrategies(t *testing.T) {
 		HTFCandles:   htfUp,
 	}, &pa, regRes)
 
-	if len(multi.Votes) != 10 || multi.Consensus.TotalVotes != 10 {
-		t.Fatalf("expected 10 votes from EvaluateAll, got votes=%d consensus=%+v", len(multi.Votes), multi.Consensus)
+	if len(multi.Votes) != 16 || multi.Consensus.TotalVotes != 16 {
+		t.Fatalf("expected 16 votes from EvaluateAll, got votes=%d consensus=%+v", len(multi.Votes), multi.Consensus)
 	}
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minFloat(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
 }

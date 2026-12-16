@@ -2,6 +2,7 @@ package strategy
 
 import (
 	"math"
+	"sort"
 
 	"tradebot/internal/models"
 )
@@ -417,4 +418,137 @@ func SessionVWAP(candles []models.Candle) (vwap, stdDev float64, hasVolume bool)
 		}
 	}
 	return vwap, stdDev, true
+}
+
+// SMAStdDev computes SMA and population standard deviation of Close prices over the latest `period` candles.
+func SMAStdDev(candles []models.Candle, period int) (sma, stdDev float64, ok bool) {
+	n := len(candles)
+	if period <= 1 || n < period {
+		return 0, 0, false
+	}
+	start := n - period
+	sum := 0.0
+	for i := start; i < n; i++ {
+		sum += candles[i].Close
+	}
+	sma = sum / float64(period)
+
+	varSq := 0.0
+	for i := start; i < n; i++ {
+		d := candles[i].Close - sma
+		varSq += d * d
+	}
+	stdDev = math.Sqrt(varSq / float64(period))
+	return sma, stdDev, stdDev > 0
+}
+
+// BollingerBandwidthSeries computes normalized Bollinger Band width ((upper - lower) / middle).
+func BollingerBandwidthSeries(candles []models.Candle, period int, mult float64) []float64 {
+	upper, middle, lower := BollingerBands(candles, period, mult)
+	out := make([]float64, len(candles))
+	for i := range candles {
+		out[i] = math.NaN()
+		if !math.IsNaN(upper[i]) && !math.IsNaN(lower[i]) && !math.IsNaN(middle[i]) && middle[i] > 0 {
+			out[i] = (upper[i] - lower[i]) / middle[i]
+		}
+	}
+	return out
+}
+
+// MedianValid returns the median over up to `window` trailing non-NaN elements in series.
+func MedianValid(series []float64, window int) (float64, bool) {
+	n := len(series)
+	if n == 0 {
+		return 0, false
+	}
+	start := 0
+	if window > 0 && n > window {
+		start = n - window
+	}
+	vals := make([]float64, 0, n-start)
+	for i := start; i < n; i++ {
+		if !math.IsNaN(series[i]) && !math.IsInf(series[i], 0) {
+			vals = append(vals, series[i])
+		}
+	}
+	if len(vals) == 0 {
+		return 0, false
+	}
+	sort.Float64s(vals)
+	m := len(vals)
+	if m%2 == 1 {
+		return vals[m/2], true
+	}
+	return (vals[m/2-1] + vals[m/2]) / 2.0, true
+}
+
+// AlignedReturnPairs intersects two candle series by UTC OpenTime and computes
+// chronological percentage close returns for Pearson correlation analysis.
+func AlignedReturnPairs(primary, benchmark []models.Candle) (rA, rB []float64) {
+	if len(primary) < 2 || len(benchmark) < 2 {
+		return nil, nil
+	}
+	benchByTS := make(map[int64]float64, len(benchmark))
+	for _, b := range benchmark {
+		if b.Close > 0 {
+			benchByTS[b.OpenTime.UTC().Unix()] = b.Close
+		}
+	}
+	var pairedA, pairedB []float64
+	for _, a := range primary {
+		if a.Close <= 0 {
+			continue
+		}
+		if bc, ok := benchByTS[a.OpenTime.UTC().Unix()]; ok {
+			pairedA = append(pairedA, a.Close)
+			pairedB = append(pairedB, bc)
+		}
+	}
+	if len(pairedA) < 3 {
+		return nil, nil
+	}
+	rA = make([]float64, 0, len(pairedA)-1)
+	rB = make([]float64, 0, len(pairedB)-1)
+	for i := 1; i < len(pairedA); i++ {
+		if pairedA[i-1] > 0 && pairedB[i-1] > 0 {
+			rA = append(rA, (pairedA[i]-pairedA[i-1])/pairedA[i-1])
+			rB = append(rB, (pairedB[i]-pairedB[i-1])/pairedB[i-1])
+		}
+	}
+	return rA, rB
+}
+
+// PearsonCorrelation computes sample Pearson correlation coefficient r in [-1, 1].
+func PearsonCorrelation(xs, ys []float64) (float64, bool) {
+	n := len(xs)
+	if n < 3 || len(ys) != n {
+		return 0, false
+	}
+	var sumX, sumY float64
+	for i := 0; i < n; i++ {
+		sumX += xs[i]
+		sumY += ys[i]
+	}
+	meanX := sumX / float64(n)
+	meanY := sumY / float64(n)
+
+	var cov, varX, varY float64
+	for i := 0; i < n; i++ {
+		dx := xs[i] - meanX
+		dy := ys[i] - meanY
+		cov += dx * dy
+		varX += dx * dx
+		varY += dy * dy
+	}
+	denom := math.Sqrt(varX * varY)
+	if denom <= 1e-12 {
+		return 0, false
+	}
+	r := cov / denom
+	if r > 1 {
+		r = 1
+	} else if r < -1 {
+		r = -1
+	}
+	return r, true
 }
