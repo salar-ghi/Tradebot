@@ -5,6 +5,7 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
+  BookOpen,
   CheckCircle2,
   Clock,
   Coins,
@@ -22,6 +23,10 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  ConceptsGuideModal,
+  type GuideCategoryKey,
+} from "@/components/concepts-guide";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { Input } from "@/components/ui/input";
 import {
@@ -148,6 +153,7 @@ type TokenStrategyLabProps = {
   timeframe?: string;
   onSymbolChange?: (nextSymbol: string) => void;
   onTimeframeChange?: (nextTimeframe: string) => void;
+  onOpenConceptsGuide?: (category?: GuideCategoryKey) => void;
 };
 
 export function TokenStrategyLab({
@@ -155,9 +161,24 @@ export function TokenStrategyLab({
   timeframe: controlledTimeframe,
   onSymbolChange,
   onTimeframeChange,
+  onOpenConceptsGuide,
 }: TokenStrategyLabProps = {}) {
   const [localSymbol, setLocalSymbol] = useState("SOLUSDT");
   const [localTimeframe, setLocalTimeframe] = useState("1h");
+  const [localGuideOpen, setLocalGuideOpen] = useState(false);
+  const [localGuideCategory, setLocalGuideCategory] = useState<GuideCategoryKey>("strategies");
+
+  const handleOpenGuide = useCallback(
+    (category: GuideCategoryKey = "strategies") => {
+      if (onOpenConceptsGuide) {
+        onOpenConceptsGuide(category);
+      } else {
+        setLocalGuideCategory(category);
+        setLocalGuideOpen(true);
+      }
+    },
+    [onOpenConceptsGuide]
+  );
 
   const symbol = controlledSymbol ?? localSymbol;
   const timeframe = controlledTimeframe ?? localTimeframe;
@@ -635,6 +656,17 @@ export function TokenStrategyLab({
                   )}
                 </Badge>
               )}
+
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => handleOpenGuide("strategies")}
+                className="gap-1.5 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-950"
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                راهنمای استراتژی‌ها و سیگنال‌ها
+              </Button>
             </div>
           </form>
 
@@ -1022,6 +1054,16 @@ export function TokenStrategyLab({
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => handleOpenGuide("validation")}
+                className="gap-1.5 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-950"
+              >
+                <BookOpen className="h-4 w-4" />
+                راهنمای Sharpe و مونت‌کارلو
+              </Button>
+              <Button
+                type="button"
                 variant="outline"
                 disabled={loadingRuns || validating}
                 onClick={() => void handleLoadValidationRuns()}
@@ -1353,6 +1395,14 @@ export function TokenStrategyLab({
           </div>
         </CardContent>
       </Card>
+
+      {!onOpenConceptsGuide && (
+        <ConceptsGuideModal
+          open={localGuideOpen}
+          onClose={() => setLocalGuideOpen(false)}
+          initialCategory={localGuideCategory}
+        />
+      )}
     </div>
   );
 }

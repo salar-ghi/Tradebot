@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  BookOpen,
   Database,
   Download,
   Loader2,
@@ -23,6 +24,10 @@ import {
   DEFAULT_PA_LAYERS,
   type PriceActionLayers,
 } from "@/components/candle-chart";
+import {
+  ConceptsGuideModal,
+  type GuideCategoryKey,
+} from "@/components/concepts-guide";
 import {
   fetchBotPredictions,
   fetchCachedSymbols,
@@ -121,6 +126,7 @@ type MarketTerminalProps = {
   initialTimeframe?: string;
   autoLoadOnMount?: boolean;
   onSymbolLoaded?: (exchangePair: string, timeframe: string) => void;
+  onOpenConceptsGuide?: (category?: GuideCategoryKey) => void;
 };
 
 export function MarketTerminal({
@@ -129,6 +135,7 @@ export function MarketTerminal({
   initialTimeframe,
   autoLoadOnMount = false,
   onSymbolLoaded,
+  onOpenConceptsGuide,
 }: MarketTerminalProps = {}) {
   const [query, setQuery] = useState(initialSymbol ?? "solana");
   const [timeframe, setTimeframe] = useState(initialTimeframe ?? "1d");
@@ -138,6 +145,20 @@ export function MarketTerminal({
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryResponse | null>(null);
   const [metrics, setMetrics] = useState<AssetMetricsResponse | null>(null);
+  const [localGuideOpen, setLocalGuideOpen] = useState(false);
+  const [localGuideCategory, setLocalGuideCategory] = useState<GuideCategoryKey>("price_action");
+
+  const handleOpenGuide = useCallback(
+    (category: GuideCategoryKey = "price_action") => {
+      if (onOpenConceptsGuide) {
+        onOpenConceptsGuide(category);
+      } else {
+        setLocalGuideCategory(category);
+        setLocalGuideOpen(true);
+      }
+    },
+    [onOpenConceptsGuide]
+  );
   const [metricsLoading, setMetricsLoading] = useState(false);
   const [priceAction, setPriceAction] = useState<PriceActionResponse | null>(null);
   const [showPriceAction, setShowPriceAction] = useState(false);
@@ -720,6 +741,16 @@ export function MarketTerminal({
                 {sidebarOpen ? "مخفی‌کردن کش" : "نمایش کش"}
               </span>
             </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => handleOpenGuide("price_action")}
+              className="gap-1.5 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-950"
+            >
+              <BookOpen className="h-4 w-4" />
+              راهنمای پرایس اکشن
+            </Button>
           </div>
         </form>
 
@@ -1029,6 +1060,19 @@ export function MarketTerminal({
                       </button>
                     );
                   })}
+
+                  <button
+                    type="button"
+                    onClick={() => handleOpenGuide("price_action")}
+                    className={`ms-auto inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                      isFullscreen
+                        ? "border-slate-700 bg-slate-800 text-emerald-300 hover:bg-slate-700"
+                        : "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                    }`}
+                  >
+                    <BookOpen className="h-3 w-3" />
+                    توضیح BOS / CHoCH / FVG
+                  </button>
                 </div>
               )}
 
@@ -1180,6 +1224,14 @@ export function MarketTerminal({
           </aside>
         )}
       </section>
+
+      {!onOpenConceptsGuide && (
+        <ConceptsGuideModal
+          open={localGuideOpen}
+          onClose={() => setLocalGuideOpen(false)}
+          initialCategory={localGuideCategory}
+        />
+      )}
     </div>
   );
 }

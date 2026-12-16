@@ -1,10 +1,14 @@
 "use client";
 
-import { useState } from "react";
-import { Bot, CandlestickChart, FlaskConical } from "lucide-react";
+import { useCallback, useState } from "react";
+import { BookOpen, Bot, CandlestickChart, FlaskConical } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { BotDashboard } from "@/components/bot-dashboard";
+import {
+  ConceptsGuideModal,
+  type GuideCategoryKey,
+} from "@/components/concepts-guide";
 import { MarketTerminal } from "@/components/market-terminal";
 import { TokenStrategyLab } from "@/components/token-strategy-lab";
 
@@ -15,6 +19,13 @@ export function TradingWorkspace() {
   const [selectedSymbol, setSelectedSymbol] = useState("SOLUSDT");
   const [selectedTimeframe, setSelectedTimeframe] = useState("1h");
   const [chartHasLoaded, setChartHasLoaded] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideCategory, setGuideCategory] = useState<GuideCategoryKey>("all");
+
+  const openGuide = useCallback((category: GuideCategoryKey = "all") => {
+    setGuideCategory(category);
+    setGuideOpen(true);
+  }, []);
 
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 px-4 py-8 sm:px-6 lg:px-8">
@@ -32,43 +43,56 @@ export function TradingWorkspace() {
             {tab === "chart"
               ? "دریافت یک‌باره تاریخچه کندل‌های رمزارز، طلا و فارکس در SQL Server و تحلیل پرایس اکشن."
               : tab === "lab"
-                ? "ارزیابی ۱۰ استراتژی مجزا در ۴ دسته، اجماع هوشمند متا-استراتژی و آزمون آماری Walk-Forward و مونت‌کارلو."
+                ? "ارزیابی جامع استراتژی‌ها در ۴ دسته، اجماع هوشمند متا-استراتژی و آزمون آماری Walk-Forward و مونت‌کارلو."
                 : "مدیریت معامله آزمایشی خودکار (Paper)، کنترل ریسک، توقف اضطراری و ژورنال خودارزیابی استراتژی‌ها."}
           </p>
         </div>
 
-        <nav className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white/80 p-1 shadow-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <nav className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white/80 p-1 shadow-sm">
+            <Button
+              type="button"
+              size="sm"
+              variant={tab === "chart" ? "default" : "ghost"}
+              onClick={() => setTab("chart")}
+              className="gap-1.5"
+            >
+              <CandlestickChart className="h-4 w-4" />
+              ترمینال نمودار
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={tab === "lab" ? "default" : "ghost"}
+              onClick={() => setTab("lab")}
+              className="gap-1.5"
+            >
+              <FlaskConical className="h-4 w-4" />
+              آزمایشگاه استراتژی توکن
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={tab === "bot" ? "default" : "ghost"}
+              onClick={() => setTab("bot")}
+              className="gap-1.5"
+            >
+              <Bot className="h-4 w-4" />
+              ربات معامله‌گر
+            </Button>
+          </nav>
+
           <Button
             type="button"
             size="sm"
-            variant={tab === "chart" ? "default" : "ghost"}
-            onClick={() => setTab("chart")}
-            className="gap-1.5"
+            variant="outline"
+            onClick={() => openGuide("all")}
+            className="gap-1.5 border-emerald-200 bg-emerald-50/70 text-emerald-900 hover:bg-emerald-100"
           >
-            <CandlestickChart className="h-4 w-4" />
-            ترمینال نمودار
+            <BookOpen className="h-4 w-4 text-emerald-700" />
+            راهنمای مفاهیم
           </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant={tab === "lab" ? "default" : "ghost"}
-            onClick={() => setTab("lab")}
-            className="gap-1.5"
-          >
-            <FlaskConical className="h-4 w-4" />
-            آزمایشگاه استراتژی توکن
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant={tab === "bot" ? "default" : "ghost"}
-            onClick={() => setTab("bot")}
-            className="gap-1.5"
-          >
-            <Bot className="h-4 w-4" />
-            ربات معامله‌گر
-          </Button>
-        </nav>
+        </div>
       </header>
 
       {tab === "chart" ? (
@@ -82,6 +106,7 @@ export function TradingWorkspace() {
             setSelectedTimeframe(tf);
             setChartHasLoaded(true);
           }}
+          onOpenConceptsGuide={openGuide}
         />
       ) : tab === "lab" ? (
         <TokenStrategyLab
@@ -95,10 +120,17 @@ export function TradingWorkspace() {
             setSelectedTimeframe(nextTF);
             setChartHasLoaded(true);
           }}
+          onOpenConceptsGuide={openGuide}
         />
       ) : (
         <BotDashboard />
       )}
+
+      <ConceptsGuideModal
+        open={guideOpen}
+        onClose={() => setGuideOpen(false)}
+        initialCategory={guideCategory}
+      />
     </div>
   );
 }
