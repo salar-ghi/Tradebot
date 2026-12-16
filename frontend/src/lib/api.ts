@@ -290,8 +290,8 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
-function getJSON<T>(path: string): Promise<T> {
-  return requestJSON<T>(path);
+function getJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return requestJSON<T>(path, signal ? { signal } : undefined);
 }
 
 function postJSON<T>(path: string, body?: unknown): Promise<T> {
@@ -499,9 +499,9 @@ export type AnalyzeResponse = {
   categories: Record<StrategyCategory, StrategyVote[]>;
 };
 
-export function fetchAnalyze(symbol: string, timeframe = "1h") {
+export function fetchAnalyze(symbol: string, timeframe = "1h", signal?: AbortSignal) {
   const params = new URLSearchParams({ symbol, timeframe });
-  return getJSON<AnalyzeResponse>(`/api/analyze?${params.toString()}`);
+  return getJSON<AnalyzeResponse>(`/api/analyze?${params.toString()}`, signal);
 }
 
 export type WindowMetrics = {
@@ -610,19 +610,25 @@ export function runValidation(req: ValidateRequest) {
   return postJSON<ValidateResponse>("/api/validate", req);
 }
 
-export function fetchValidationRuns(params?: {
-  symbol?: string;
-  timeframe?: string;
-  strategyId?: string;
-  limit?: number;
-}) {
+export function fetchValidationRuns(
+  params?: {
+    symbol?: string;
+    timeframe?: string;
+    strategyId?: string;
+    limit?: number;
+  },
+  signal?: AbortSignal
+) {
   const qs = new URLSearchParams();
   if (params?.symbol) qs.set("symbol", params.symbol);
   if (params?.timeframe) qs.set("timeframe", params.timeframe);
   if (params?.strategyId) qs.set("strategyId", params.strategyId);
   if (params?.limit) qs.set("limit", String(params.limit));
   const suffix = qs.toString();
-  return getJSON<{ runs: ValidationRunView[] }>(`/api/validation/runs${suffix ? `?${suffix}` : ""}`);
+  return getJSON<{ runs: ValidationRunView[] }>(
+    `/api/validation/runs${suffix ? `?${suffix}` : ""}`,
+    signal
+  );
 }
 
 export type StrategyDecision = {
@@ -676,7 +682,7 @@ export type ConsensusDecision = {
   evaluatedAt: string;
 };
 
-export function fetchMetaDecision(symbol: string, timeframe = "1h") {
+export function fetchMetaDecision(symbol: string, timeframe = "1h", signal?: AbortSignal) {
   const params = new URLSearchParams({ symbol, timeframe });
-  return getJSON<ConsensusDecision>(`/api/meta/decision?${params.toString()}`);
+  return getJSON<ConsensusDecision>(`/api/meta/decision?${params.toString()}`, signal);
 }

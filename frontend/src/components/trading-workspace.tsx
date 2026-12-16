@@ -12,6 +12,9 @@ type Tab = "chart" | "lab" | "bot";
 
 export function TradingWorkspace() {
   const [tab, setTab] = useState<Tab>("chart");
+  const [selectedSymbol, setSelectedSymbol] = useState("SOLUSDT");
+  const [selectedTimeframe, setSelectedTimeframe] = useState("1h");
+  const [chartHasLoaded, setChartHasLoaded] = useState(false);
 
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 px-4 py-8 sm:px-6 lg:px-8">
@@ -69,9 +72,30 @@ export function TradingWorkspace() {
       </header>
 
       {tab === "chart" ? (
-        <MarketTerminal embedded />
+        <MarketTerminal
+          embedded
+          initialSymbol={selectedSymbol}
+          initialTimeframe={selectedTimeframe}
+          autoLoadOnMount={chartHasLoaded}
+          onSymbolLoaded={(pair, tf) => {
+            setSelectedSymbol(pair);
+            setSelectedTimeframe(tf);
+            setChartHasLoaded(true);
+          }}
+        />
       ) : tab === "lab" ? (
-        <TokenStrategyLab />
+        <TokenStrategyLab
+          symbol={selectedSymbol}
+          timeframe={selectedTimeframe}
+          onSymbolChange={(nextSym) => {
+            setSelectedSymbol(nextSym);
+            setChartHasLoaded(true);
+          }}
+          onTimeframeChange={(nextTF) => {
+            setSelectedTimeframe(nextTF);
+            setChartHasLoaded(true);
+          }}
+        />
       ) : (
         <BotDashboard />
       )}

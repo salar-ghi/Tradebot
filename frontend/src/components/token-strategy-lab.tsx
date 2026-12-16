@@ -1,16 +1,18 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  Clock,
   Coins,
   FlaskConical,
   Globe,
   Loader2,
   Play,
+  Radio,
   RefreshCw,
   ShieldCheck,
   ShieldX,
@@ -37,9 +39,11 @@ import {
   fetchValidationRuns,
   normalizeConfidencePct,
   runValidation,
+  streamURL,
   type AnalyzeResponse,
   type ConsensusDecision,
   type DecisionSignal,
+  type LiveCandleEvent,
   type MarketRegime,
   type StrategyCategory,
   type StrategyDecision,
@@ -51,6 +55,7 @@ import {
 
 const QUICK_SYMBOLS = ["SOLUSDT", "BTCUSDT", "ETHUSDT", "GC=F", "EURUSD=X"];
 const LAB_TIMEFRAMES = ["15m", "1h", "4h", "1d"];
+const AUTO_REFRESH_MS = 15_000;
 
 const CATEGORY_META: Array<{
   key: StrategyCategory;
@@ -104,6 +109,18 @@ function fmtNum(v?: number | null, digits = 2): string {
   });
 }
 
+function fmtClock(isoOrDate: Date): string {
+  return isoOrDate.toLocaleTimeString("fa-IR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
 function signalBadge(signal: VoteSignal | DecisionSignal) {
   if (signal === "LONG") {
     return (
@@ -126,10 +143,48 @@ function signalBadge(signal: VoteSignal | DecisionSignal) {
   );
 }
 
-export function TokenStrategyLab() {
-  const [symbol, setSymbol] = useState("SOLUSDT");
-  const [symbolInput, setSymbolInput] = useState("SOLUSDT");
-  const [timeframe, setTimeframe] = useState("1h");
+type TokenStrategyLabProps = {
+  symbol?: string;
+  timeframe?: string;
+  onSymbolChange?: (nextSymbol: string) => void;
+  onTimeframeChange?: (nextTimeframe: string) => void;
+};
+
+export function TokenStrategyLab({
+  symbol: controlledSymbol,
+  timeframe: controlledTimeframe,
+  onSymbolChange,
+  onTimeframeChange,
+}: TokenStrategyLabProps = {}) {
+  const [localSymbol, setLocalSymbol] = useState("SOLUSDT");
+  const [localTimeframe, setLocalTimeframe] = useState("1h");
+
+  const symbol = controlledSymbol ?? localSymbol;
+  const timeframe = controlledTimeframe ?? localTimeframe;
+
+  const updateSymbol = useCallback(
+    (next: string) => {
+      if (onSymbolChange) {
+        onSymbolChange(next);
+      } else {
+        setLocalSymbol(next);
+      }
+    },
+    [onSymbolChange]
+  );
+
+  const updateTimeframe = useCallback(
+    (next: string) => {
+      if (onTimeframeChange) {
+        onTimeframeChange(next);
+      } else {
+        setLocalTimeframe(next);
+      }
+    },
+    [onTimeframeChange]
+  );
+
+  const [symbolInput, setSymbolInput] = useState(symbol);
   const [cachedSymbols, setCachedSymbols] = useState<SymbolSummary[]>([]);
 
   const [analysis, setAnalysis] = useState<AnalyzeResponse | null>(null);
@@ -137,10 +192,21 @@ export function TokenStrategyLab() {
   const [validationRuns, setValidationRuns] = useState<ValidationRunView[]>([]);
   const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
 
+  const [autoLive, setAutoLive] = useState(true);
+  const [streamConnected, setStreamConnected] = useState(false);
+  const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string | null>(null);
+
   const [loading, setLoading] = useState(false);
   const [validating, setValidating] = useState(false);
   const [loadingRuns, setLoadingRuns] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setSymbolInput(symbol);
+  }, [symbol]);
 
   useEffect(() => {
     void fetchCachedSymbols()
@@ -150,32 +216,126 @@ export function TokenStrategyLab() {
       });
   }, []);
 
-  const loadLabData = useCallback(async (targetSym: string, targetTF: string) => {
-    const cleanSym = targetSym.trim();
-    if (!cleanSym) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const [ana, meta, runsRes] = await Promise.all([
-        fetchAnalyze(cleanSym, targetTF),
-        fetchMetaDecision(cleanSym, targetTF),
-        fetchValidationRuns({ symbol: cleanSym, timeframe: targetTF, limit: 40 }).catch(() => ({
-          runs: [],
-        })),
-      ]);
-      setAnalysis(ana);
-      setMetaDecision(meta);
-      setValidationRuns(runsRes.runs ?? []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "خطا در تحلیل چنداستراتژی توکن");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadLabData = useCallback(
+    async (
+      targetSym: string,
+      targetTF: string,
+      opts: { silent?: boolean; includeValidationRuns?: boolean } = {}
+    ) => {
+      const cleanSym = targetSym.trim();
+      if (!cleanSym) return;
 
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const seq = ++reqSeqRef.current;
+
+      if (!opts.silent) {
+        setLoading(true);
+        setError(null);
+      }
+
+      const includeRuns = opts.includeValidationRuns ?? true;
+      try {
+        const [ana, meta, runsRes] = await Promise.all([
+          fetchAnalyze(cleanSym, targetTF, controller.signal),
+          fetchMetaDecision(cleanSym, targetTF, controller.signal),
+          includeRuns
+            ? fetchValidationRuns(
+                { symbol: cleanSym, timeframe: targetTF, limit: 40 },
+                controller.signal
+              ).catch((runsErr) => {
+                if (isAbortError(runsErr)) throw runsErr;
+                return { runs: [] as ValidationRunView[] };
+              })
+            : Promise.resolve(null),
+        ]);
+
+        if (controller.signal.aborted || reqSeqRef.current !== seq) {
+          return;
+        }
+        setAnalysis(ana);
+        setMetaDecision(meta);
+        if (runsRes !== null) {
+          setValidationRuns(runsRes.runs ?? []);
+        }
+        setLastUpdatedLabel(fmtClock(new Date()));
+        setError(null);
+      } catch (err) {
+        if (controller.signal.aborted || reqSeqRef.current !== seq || isAbortError(err)) {
+          return;
+        }
+        if (!opts.silent) {
+          setError(err instanceof Error ? err.message : "خطا در تحلیل چنداستراتژی توکن");
+        }
+      } finally {
+        if (!opts.silent && reqSeqRef.current === seq) {
+          setLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Initial load + reload on symbol/timeframe switch, aborting stale requests cleanly.
   useEffect(() => {
-    void loadLabData(symbol, timeframe);
+    void loadLabData(symbol, timeframe, { silent: false, includeValidationRuns: true });
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadLabData, symbol, timeframe]);
+
+  // Dynamic live mode: periodic 15s refresh + SSE /api/stream closed-candle trigger.
+  useEffect(() => {
+    if (!autoLive || !symbol.trim()) {
+      setStreamConnected(false);
+      return;
+    }
+
+    const intervalId = setInterval(() => {
+      void loadLabData(symbol, timeframe, { silent: true, includeValidationRuns: false });
+    }, AUTO_REFRESH_MS);
+
+    const es = new EventSource(streamURL(symbol, timeframe));
+    es.onopen = () => {
+      setStreamConnected(true);
+    };
+    es.onerror = () => {
+      setStreamConnected(false);
+    };
+    es.onmessage = (msg) => {
+      if (!msg.data) return;
+      try {
+        const ev = JSON.parse(msg.data) as LiveCandleEvent;
+        if (typeof ev?.close === "number" && ev.close > 0) {
+          setAnalysis((prev) => {
+            if (!prev) return prev;
+            if (prev.symbol.exchangePair.toUpperCase() !== ev.symbol.toUpperCase()) {
+              return prev;
+            }
+            return {
+              ...prev,
+              snapshot: {
+                ...prev.snapshot,
+                latestClose: ev.close,
+              },
+            };
+          });
+        }
+        if (ev?.isClosed) {
+          void loadLabData(symbol, timeframe, { silent: true, includeValidationRuns: false });
+        }
+      } catch {
+        // Ignore malformed non-JSON SSE comments/pings.
+      }
+    };
+
+    return () => {
+      clearInterval(intervalId);
+      es.close();
+      setStreamConnected(false);
+    };
+  }, [autoLive, loadLabData, symbol, timeframe]);
 
   const handleLoadValidationRuns = async () => {
     setLoadingRuns(true);
@@ -201,6 +361,7 @@ export function TokenStrategyLab() {
       ]);
       setValidationRuns(runsRes.runs ?? []);
       setMetaDecision(updatedMeta);
+      setLastUpdatedLabel(fmtClock(new Date()));
     } catch (err) {
       setError(err instanceof Error ? err.message : "خطا در اجرای اعتبارسنجی آماری");
     } finally {
@@ -244,9 +405,9 @@ export function TokenStrategyLab() {
     const cleaned = symbolInput.trim();
     if (!cleaned) return;
     if (cleaned === symbol) {
-      void loadLabData(cleaned, timeframe);
+      void loadLabData(cleaned, timeframe, { silent: false, includeValidationRuns: true });
     } else {
-      setSymbol(cleaned);
+      updateSymbol(cleaned);
     }
   };
 
@@ -257,7 +418,7 @@ export function TokenStrategyLab() {
         <CardContent className="flex flex-col gap-4 p-4 sm:p-5">
           <form
             onSubmit={submitSymbol}
-            className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between"
+            className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between"
           >
             <div className="flex flex-1 flex-wrap items-end gap-3">
               <div className="min-w-[200px] flex-1 sm:max-w-xs">
@@ -274,12 +435,15 @@ export function TokenStrategyLab() {
 
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-600">تایم‌فریم</label>
-                <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1">
+                <div
+                  dir="ltr"
+                  className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1"
+                >
                   {LAB_TIMEFRAMES.map((tf) => (
                     <button
                       key={tf}
                       type="button"
-                      onClick={() => setTimeframe(tf)}
+                      onClick={() => updateTimeframe(tf)}
                       className={`rounded-md px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
                         timeframe === tf
                           ? "bg-slate-900 text-white"
@@ -302,44 +466,74 @@ export function TokenStrategyLab() {
               </Button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              {QUICK_SYMBOLS.map((qSym) => (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant={autoLive ? "default" : "outline"}
+                onClick={() => setAutoLive((prev) => !prev)}
+                className={
+                  autoLive
+                    ? "gap-1.5 bg-emerald-700 text-white hover:bg-emerald-800"
+                    : "gap-1.5"
+                }
+              >
+                <Radio className={`h-3.5 w-3.5 ${autoLive ? "animate-pulse" : ""}`} />
+                به‌روزرسانی خودکار (Live 15s)
+              </Button>
+
+              {lastUpdatedLabel && (
+                <Badge variant="outline" className="gap-1.5 bg-white/90 text-xs text-slate-700">
+                  <Clock className="h-3.5 w-3.5 text-slate-500" />
+                  <span>آخرین بروزرسانی:</span>
+                  <span dir="ltr" className="font-mono">
+                    {lastUpdatedLabel}
+                  </span>
+                  {autoLive && streamConnected && (
+                    <span className="h-2 w-2 rounded-full bg-emerald-500" title="متصل به استریم زنده" />
+                  )}
+                </Badge>
+              )}
+            </div>
+          </form>
+
+          <div dir="ltr" className="flex flex-wrap items-center gap-1.5">
+            {QUICK_SYMBOLS.map((qSym) => (
+              <Button
+                key={qSym}
+                type="button"
+                size="sm"
+                variant={symbol.toUpperCase() === qSym ? "default" : "outline"}
+                onClick={() => {
+                  setSymbolInput(qSym);
+                  updateSymbol(qSym);
+                }}
+                className="font-mono text-xs"
+              >
+                {qSym}
+              </Button>
+            ))}
+            {cachedSymbols
+              .filter((cs) => !QUICK_SYMBOLS.includes(cs.symbol.exchangePair))
+              .slice(0, 4)
+              .map((cs) => (
                 <Button
-                  key={qSym}
+                  key={cs.symbol.id}
                   type="button"
                   size="sm"
-                  variant={symbol.toUpperCase() === qSym ? "default" : "outline"}
+                  variant={
+                    symbol.toUpperCase() === cs.symbol.exchangePair ? "default" : "outline"
+                  }
                   onClick={() => {
-                    setSymbolInput(qSym);
-                    setSymbol(qSym);
+                    setSymbolInput(cs.symbol.exchangePair);
+                    updateSymbol(cs.symbol.exchangePair);
                   }}
                   className="font-mono text-xs"
                 >
-                  {qSym}
+                  {cs.symbol.exchangePair}
                 </Button>
               ))}
-              {cachedSymbols
-                .filter((cs) => !QUICK_SYMBOLS.includes(cs.symbol.exchangePair))
-                .slice(0, 4)
-                .map((cs) => (
-                  <Button
-                    key={cs.symbol.id}
-                    type="button"
-                    size="sm"
-                    variant={
-                      symbol.toUpperCase() === cs.symbol.exchangePair ? "default" : "outline"
-                    }
-                    onClick={() => {
-                      setSymbolInput(cs.symbol.exchangePair);
-                      setSymbol(cs.symbol.exchangePair);
-                    }}
-                    className="font-mono text-xs"
-                  >
-                    {cs.symbol.exchangePair}
-                  </Button>
-                ))}
-            </div>
-          </form>
+          </div>
 
           {error && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -356,7 +550,9 @@ export function TokenStrategyLab() {
             <CardContent className="p-3.5">
               <div className="flex items-center justify-between text-xs text-slate-500">
                 <InfoTooltip term="Market Regime" label="رژیم فعلی بازار" align="start" />
-                <span className="font-mono">{analysis?.symbol.exchangePair ?? symbol}</span>
+                <span dir="ltr" className="font-mono">
+                  {analysis?.symbol.exchangePair ?? symbol}
+                </span>
               </div>
               <div className="mt-1.5 flex items-center justify-between gap-2">
                 <span className="text-base font-bold text-slate-900">
@@ -443,7 +639,7 @@ export function TokenStrategyLab() {
               <p className="text-xs text-slate-500">برآیند اولیه آراء (۱۰ استراتژی)</p>
               <div className="mt-1.5 flex items-center justify-between gap-2">
                 {signalBadge(analysis?.consensus.signal ?? "NEUTRAL")}
-                <span className="font-mono text-xs text-slate-700">
+                <span dir="ltr" className="font-mono text-xs text-slate-700">
                   {analysis?.consensus.longVotes ?? 0}L / {analysis?.consensus.shortVotes ?? 0}S
                 </span>
               </div>
@@ -647,9 +843,16 @@ export function TokenStrategyLab() {
               </div>
               <div>
                 <p className="text-xs text-slate-500">استراتژی مبنای اجرا</p>
-                <p className="mt-1 font-mono text-sm font-semibold text-slate-900">
-                  {metaDecision.winningStrategyId ?? "ندارد (NO_TRADE)"}
-                </p>
+                {metaDecision.winningStrategyId ? (
+                  <p
+                    dir="ltr"
+                    className="mt-1 text-right font-mono text-sm font-semibold text-slate-900"
+                  >
+                    {metaDecision.winningStrategyId}
+                  </p>
+                ) : (
+                  <p className="mt-1 text-sm font-semibold text-slate-900">ندارد (NO_TRADE)</p>
+                )}
               </div>
               <div>
                 <p className="text-xs text-slate-500">محدوده ورود / حد ضرر / حد سود</p>
@@ -713,7 +916,7 @@ export function TokenStrategyLab() {
               {disabledStrategies.length === 0 ? (
                 <p className="text-xs text-slate-500">استراتژی غیرفعالی وجود ندارد.</p>
               ) : (
-                <ul className="max-h-60 space-y-2 overflow-y-auto pl-1 text-xs">
+                <ul className="max-h-60 space-y-2 overflow-y-auto pe-1 text-xs">
                   {disabledStrategies.map((sd) => (
                     <li
                       key={sd.strategyId}
@@ -752,7 +955,10 @@ export function TokenStrategyLab() {
                 </div>
               </div>
               <Badge variant="outline" className="font-mono text-xs">
-                {latestValidationByStrategy.length} گزارش ثبت‌شده برای {symbol} ({timeframe})
+                {latestValidationByStrategy.length} گزارش ثبت‌شده برای{" "}
+                <span dir="ltr" className="ms-1">
+                  {symbol} ({timeframe})
+                </span>
               </Badge>
             </div>
 
@@ -814,12 +1020,12 @@ export function TokenStrategyLab() {
                                 </Badge>
                               )}
                             </TableCell>
-                            <TableCell dir="ltr" className="font-mono text-xs">
+                            <TableCell dir="ltr" className="text-right font-mono text-xs">
                               {run.oosSampleSize}
                             </TableCell>
                             <TableCell
                               dir="ltr"
-                              className={`font-mono text-xs font-semibold ${
+                              className={`text-right font-mono text-xs font-semibold ${
                                 run.oosSharpe > 1.5 ? "text-emerald-700" : "text-red-600"
                               }`}
                             >
@@ -827,18 +1033,18 @@ export function TokenStrategyLab() {
                             </TableCell>
                             <TableCell
                               dir="ltr"
-                              className={`font-mono text-xs font-semibold ${
+                              className={`text-right font-mono text-xs font-semibold ${
                                 run.oosProfitFactor > 1.3 ? "text-emerald-700" : "text-red-600"
                               }`}
                             >
                               {fmtNum(run.oosProfitFactor, 2)}
                             </TableCell>
-                            <TableCell dir="ltr" className="font-mono text-xs">
+                            <TableCell dir="ltr" className="text-right font-mono text-xs">
                               {fmtNum(run.oosExpectancyR, 2)}R
                             </TableCell>
                             <TableCell
                               dir="ltr"
-                              className={`font-mono text-xs font-semibold ${
+                              className={`text-right font-mono text-xs font-semibold ${
                                 run.oosSampleSize > 0 && run.monteCarloP95Drawdown <= 15
                                   ? "text-emerald-700"
                                   : "text-red-600"
@@ -846,7 +1052,7 @@ export function TokenStrategyLab() {
                             >
                               {fmtNum(run.monteCarloP95Drawdown, 2)}%
                             </TableCell>
-                            <TableCell dir="ltr" className="font-mono text-xs">
+                            <TableCell dir="ltr" className="text-right font-mono text-xs">
                               {fmtNum(run.monteCarloP5Return, 2)}%
                             </TableCell>
                             <TableCell>

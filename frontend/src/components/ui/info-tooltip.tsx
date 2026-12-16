@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { HelpCircle } from "lucide-react";
 
 import { cn } from "@/lib/utils";
@@ -69,6 +70,15 @@ type InfoTooltipProps = {
   align?: "center" | "start" | "end";
 };
 
+type PortalCoords = {
+  top: number;
+  left: number;
+  placeBelow: boolean;
+};
+
+const POPOVER_WIDTH = 288;
+const VIEWPORT_PADDING = 12;
+
 export function InfoTooltip({
   term,
   title,
@@ -77,60 +87,137 @@ export function InfoTooltip({
   className,
   align = "center",
 }: InfoTooltipProps) {
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLSpanElement | null>(null);
+  const [mounted, setMounted] = useState(false);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [coords, setCoords] = useState<PortalCoords>({
+    top: 0,
+    left: 0,
+    placeBelow: false,
+  });
+
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tooltipId = useId();
+
+  const open = hoverOpen || pinnedOpen;
 
   const entry = term ? CONCEPT_GLOSSARY[term] : undefined;
   const resolvedTitle = title ?? entry?.title ?? term ?? "راهنما";
   const resolvedDesc = description ?? entry?.description ?? "";
 
   useEffect(() => {
+    setMounted(true);
+    return () => {
+      if (leaveTimerRef.current) {
+        clearTimeout(leaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  const updateCoords = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el || typeof window === "undefined") return;
+    const rect = el.getBoundingClientRect();
+    const placeBelow = rect.top < 150;
+
+    let rawLeft: number;
+    if (align === "start") {
+      // RTL start = right edge of trigger
+      rawLeft = rect.right - POPOVER_WIDTH;
+    } else if (align === "end") {
+      // RTL end = left edge of trigger
+      rawLeft = rect.left;
+    } else {
+      rawLeft = rect.left + rect.width / 2 - POPOVER_WIDTH / 2;
+    }
+
+    const maxLeft = Math.max(VIEWPORT_PADDING, window.innerWidth - POPOVER_WIDTH - VIEWPORT_PADDING);
+    const left = Math.min(Math.max(VIEWPORT_PADDING, rawLeft), maxLeft);
+    const top = placeBelow ? rect.bottom + 8 : rect.top - 8;
+
+    setCoords({ top, left, placeBelow });
+  }, [align]);
+
+  useEffect(() => {
     if (!open) return;
+    updateCoords();
+
+    const onReposition = () => updateCoords();
     const onPointerDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
+      const target = e.target as Node;
+      const inTrigger = triggerRef.current?.contains(target);
+      const inPopover = popoverRef.current?.contains(target);
+      if (!inTrigger && !inPopover) {
+        setPinnedOpen(false);
+        setHoverOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        setPinnedOpen(false);
+        setHoverOpen(false);
+      }
     };
+
+    window.addEventListener("scroll", onReposition, true);
+    window.addEventListener("resize", onReposition);
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
     return () => {
+      window.removeEventListener("scroll", onReposition, true);
+      window.removeEventListener("resize", onReposition);
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [open, updateCoords]);
+
+  const cancelLeaveClose = () => {
+    if (leaveTimerRef.current) {
+      clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+  };
+
+  const scheduleHoverClose = () => {
+    cancelLeaveClose();
+    leaveTimerRef.current = setTimeout(() => {
+      setHoverOpen(false);
+    }, 90);
+  };
 
   if (!resolvedDesc) {
     return label ? <span className={className}>{label}</span> : null;
   }
 
-  const posClass =
-    align === "start"
-      ? "right-0"
-      : align === "end"
-        ? "left-0"
-        : "left-1/2 -translate-x-1/2";
-
   return (
-    <span
-      ref={rootRef}
-      className={cn("relative inline-flex items-center gap-1 align-middle", className)}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-    >
+    <span className={cn("inline-flex items-center gap-1 align-middle", className)}>
       <button
+        ref={triggerRef}
         type="button"
         aria-expanded={open}
         aria-describedby={open ? tooltipId : undefined}
+        onMouseEnter={() => {
+          cancelLeaveClose();
+          updateCoords();
+          setHoverOpen(true);
+        }}
+        onMouseLeave={scheduleHoverClose}
+        onFocus={() => {
+          cancelLeaveClose();
+          updateCoords();
+          setHoverOpen(true);
+        }}
+        onBlur={() => {
+          if (!pinnedOpen) setHoverOpen(false);
+        }}
         onClick={(e) => {
           e.stopPropagation();
-          setOpen((prev) => !prev);
+          cancelLeaveClose();
+          updateCoords();
+          setPinnedOpen((prev) => !prev);
         }}
-        onFocus={() => setOpen(true)}
-        onBlur={() => setOpen(false)}
         className={cn(
           "inline-flex items-center gap-1 rounded text-inherit transition-colors focus:outline-none focus:ring-1 focus:ring-emerald-600/50",
           label
@@ -142,20 +229,30 @@ export function InfoTooltip({
         <HelpCircle className="h-3.5 w-3.5 shrink-0 text-slate-400 hover:text-emerald-700" />
       </button>
 
-      {open && (
-        <span
-          id={tooltipId}
-          role="tooltip"
-          dir="rtl"
-          className={cn(
-            "pointer-events-auto absolute bottom-full z-50 mb-2 w-72 rounded-xl border border-slate-700 bg-slate-900 p-3 text-right text-xs text-slate-100 shadow-xl",
-            posClass
-          )}
-        >
-          <span className="block font-semibold text-emerald-300">{resolvedTitle}</span>
-          <span className="mt-1 block leading-relaxed text-slate-200">{resolvedDesc}</span>
-        </span>
-      )}
+      {mounted &&
+        open &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            id={tooltipId}
+            role="tooltip"
+            dir="rtl"
+            onMouseEnter={cancelLeaveClose}
+            onMouseLeave={scheduleHoverClose}
+            style={{
+              position: "fixed",
+              top: coords.top,
+              left: coords.left,
+              width: POPOVER_WIDTH,
+              transform: coords.placeBelow ? "translateY(0)" : "translateY(-100%)",
+            }}
+            className="z-[9999] rounded-xl border border-slate-700 bg-slate-900 p-3 text-right text-xs text-slate-100 shadow-2xl"
+          >
+            <span className="block font-semibold text-emerald-300">{resolvedTitle}</span>
+            <span className="mt-1 block leading-relaxed text-slate-200">{resolvedDesc}</span>
+          </div>,
+          document.body
+        )}
     </span>
   );
 }

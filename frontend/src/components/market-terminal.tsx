@@ -115,9 +115,23 @@ function localizeError(err: unknown): string {
   return msg || "خطا در بارگذاری تاریخچه بازار";
 }
 
-export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}) {
-  const [query, setQuery] = useState("solana");
-  const [timeframe, setTimeframe] = useState("1d");
+type MarketTerminalProps = {
+  embedded?: boolean;
+  initialSymbol?: string;
+  initialTimeframe?: string;
+  autoLoadOnMount?: boolean;
+  onSymbolLoaded?: (exchangePair: string, timeframe: string) => void;
+};
+
+export function MarketTerminal({
+  embedded = false,
+  initialSymbol,
+  initialTimeframe,
+  autoLoadOnMount = false,
+  onSymbolLoaded,
+}: MarketTerminalProps = {}) {
+  const [query, setQuery] = useState(initialSymbol ?? "solana");
+  const [timeframe, setTimeframe] = useState(initialTimeframe ?? "1d");
   const [timeframes, setTimeframes] = useState<string[]>(FALLBACK_TIMEFRAMES);
   const [loading, setLoading] = useState(false);
   const [paLoading, setPaLoading] = useState(false);
@@ -143,6 +157,10 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   // Suppresses /api/search when query is updated programmatically after loading/selecting a symbol.
   const skipSearchRef = useRef(true);
   const searchSeqRef = useRef(0);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onSymbolLoadedRef = useRef(onSymbolLoaded);
+  onSymbolLoadedRef.current = onSymbolLoaded;
   const paSeqRef = useRef(0);
   const metricsSeqRef = useRef(0);
   const predSeqRef = useRef(0);
@@ -194,6 +212,21 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   useEffect(() => {
     void loadMeta();
   }, [loadMeta]);
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setSuggestions([]);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      if (blurTimerRef.current) {
+        clearTimeout(blurTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (skipSearchRef.current) {
@@ -298,6 +331,7 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
         setPriceFlash(null);
         setQuery(data.symbol.displayName);
         setTimeframe(data.timeframe);
+        onSymbolLoadedRef.current?.(data.symbol.exchangePair, data.timeframe);
         void loadMetrics(data.symbol.exchangePair);
         if (showPredictionRef.current) {
           void loadPredictionsForSymbol(data.symbol.exchangePair);
@@ -394,6 +428,13 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   );
 
   useEffect(() => {
+    if (!autoLoadOnMount || !initialSymbol?.trim()) return;
+    void loadHistory(initialSymbol.trim(), initialTimeframe ?? "1d", false);
+    // Only trigger automatic reload on mount / explicit lifted-state transition when requested.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoLoadOnMount]);
+
+  useEffect(() => {
     return () => {
       if (flashTimerRef.current) {
         clearTimeout(flashTimerRef.current);
@@ -468,12 +509,25 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
 
       <section className="rounded-2xl border border-slate-200 bg-white/80 p-4 shadow-sm backdrop-blur sm:p-5">
         <form onSubmit={onSubmit} className="flex flex-col gap-3 lg:flex-row lg:items-end">
-          <div className="relative flex-1">
+          <div ref={searchBoxRef} className="relative flex-1">
             <label className="mb-1.5 block text-xs font-medium text-slate-500">نماد معاملاتی</label>
-            <div className="relative">
-              <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <div dir="ltr" className="relative">
+              <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <Input
+                dir="ltr"
                 value={query}
+                onFocus={() => {
+                  if (blurTimerRef.current) {
+                    clearTimeout(blurTimerRef.current);
+                    blurTimerRef.current = null;
+                  }
+                }}
+                onBlur={() => {
+                  if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+                  blurTimerRef.current = setTimeout(() => {
+                    setSuggestions([]);
+                  }, 150);
+                }}
                 onChange={(e) => {
                   skipSearchRef.current = false;
                   setQuery(e.target.value);
@@ -484,7 +538,7 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
                   }
                 }}
                 placeholder="مثلاً solana، طلا، GC=F، EURUSD=X یا ETHUSDT..."
-                className="pr-9"
+                className="ps-9"
                 autoComplete="off"
               />
             </div>
@@ -494,6 +548,13 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
                   <button
                     key={`${s.exchangePair}-${s.queryName}`}
                     type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      if (blurTimerRef.current) {
+                        clearTimeout(blurTimerRef.current);
+                        blurTimerRef.current = null;
+                      }
+                    }}
                     className="flex w-full items-center justify-between px-3 py-2 text-right text-sm hover:bg-slate-50"
                     onClick={() => {
                       skipSearchRef.current = true;
