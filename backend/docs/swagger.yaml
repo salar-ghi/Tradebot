@@ -170,6 +170,31 @@ definitions:
           type: string
         type: array
     type: object
+  handlers.AnalyzeResponse:
+    properties:
+      categories:
+        additionalProperties:
+          items:
+            $ref: '#/definitions/strategy.StrategyVote'
+          type: array
+        type: object
+      consensus:
+        $ref: '#/definitions/strategy.VoteConsensus'
+      priceActionBias:
+        $ref: '#/definitions/priceaction.Direction'
+      regime:
+        $ref: '#/definitions/strategy.RegimeResult'
+      snapshot:
+        $ref: '#/definitions/handlers.SnapshotSummary'
+      symbol:
+        $ref: '#/definitions/models.Symbol'
+      timeframe:
+        type: string
+      votes:
+        items:
+          $ref: '#/definitions/strategy.StrategyVote'
+        type: array
+    type: object
   handlers.BotPredictionsResponse:
     properties:
       predictions:
@@ -207,6 +232,41 @@ definitions:
         items:
           $ref: '#/definitions/models.SearchResult'
         type: array
+    type: object
+  handlers.SnapshotSummary:
+    properties:
+      candleCount:
+        type: integer
+      capturedAt:
+        type: string
+      fundingRate:
+        type: number
+      htfCandleCount:
+        type: integer
+      htfTimeframe:
+        type: string
+      latestClose:
+        type: number
+      latestOpenTime:
+        type: string
+      macroEvents:
+        items:
+          $ref: '#/definitions/models.EconomicEvent'
+        type: array
+      macroEventsCount:
+        type: integer
+      metrics:
+        $ref: '#/definitions/models.CoinMetrics'
+      openInterest:
+        type: number
+      orderBookImbalance:
+        type: number
+      sourceErrors:
+        additionalProperties:
+          type: string
+        type: object
+      spreadBps:
+        type: number
     type: object
   handlers.TimeframesResponse:
     properties:
@@ -296,6 +356,37 @@ definitions:
       volume:
         type: number
     type: object
+  models.CoinMetrics:
+    properties:
+      ath:
+        type: number
+      athChangePercentage:
+        type: number
+      athDate:
+        type: string
+      atl:
+        type: number
+      atlChangePercentage:
+        type: number
+      atlDate:
+        type: string
+      circulatingSupply:
+        type: number
+      coinGeckoId:
+        type: string
+      currency:
+        type: string
+      currentPrice:
+        type: number
+      exchangePair:
+        type: string
+      fetchedAt:
+        type: string
+      marketCap:
+        type: number
+      marketCapRank:
+        type: integer
+    type: object
   models.DatasetMeta:
     properties:
       candleCount:
@@ -313,6 +404,19 @@ definitions:
       symbolId:
         type: integer
       timeframe:
+        type: string
+    type: object
+  models.EconomicEvent:
+    properties:
+      currency:
+        description: e.g. "USD", "EUR"
+        type: string
+      eventTime:
+        type: string
+      impact:
+        description: '"HIGH", "MEDIUM", "LOW"'
+        type: string
+      title:
         type: string
     type: object
   models.HistoryResponse:
@@ -765,6 +869,112 @@ definitions:
       timeframe:
         type: string
     type: object
+  strategy.Regime:
+    enum:
+    - TRENDING_UP
+    - TRENDING_DOWN
+    - RANGING
+    - HIGH_VOLATILITY
+    type: string
+    x-enum-varnames:
+    - RegimeTrendingUp
+    - RegimeTrendingDown
+    - RegimeRanging
+    - RegimeHighVolatility
+  strategy.RegimeResult:
+    properties:
+      adx:
+        type: number
+      atr:
+        type: number
+      atrPercentile:
+        type: number
+      ema50:
+        type: number
+      ema50Slope:
+        type: number
+      ema200:
+        type: number
+      minusDi:
+        type: number
+      plusDi:
+        type: number
+      regime:
+        $ref: '#/definitions/strategy.Regime'
+    type: object
+  strategy.StrategyCategory:
+    enum:
+    - technical
+    - fundamental
+    - quantitative
+    - onchain
+    type: string
+    x-enum-varnames:
+    - CategoryTechnical
+    - CategoryFundamental
+    - CategoryQuantitative
+    - CategoryOnChain
+  strategy.StrategyVote:
+    properties:
+      allowedRegimes:
+        items:
+          $ref: '#/definitions/strategy.Regime'
+        type: array
+      category:
+        $ref: '#/definitions/strategy.StrategyCategory'
+      confidence:
+        description: 0..100
+        type: number
+      descriptionFa:
+        type: string
+      entry:
+        type: number
+      expectedRR:
+        type: number
+      name:
+        type: string
+      nameFa:
+        type: string
+      reasonFa:
+        type: string
+      regimeAllowed:
+        type: boolean
+      signal:
+        $ref: '#/definitions/strategy.VoteSignal'
+      stopLoss:
+        type: number
+      strategyId:
+        type: string
+      takeProfit:
+        type: number
+    type: object
+  strategy.VoteConsensus:
+    properties:
+      averageConfidence:
+        type: number
+      longVotes:
+        type: integer
+      neutralVotes:
+        type: integer
+      shortVotes:
+        type: integer
+      signal:
+        $ref: '#/definitions/strategy.VoteSignal'
+      summaryFa:
+        type: string
+      totalVotes:
+        type: integer
+    type: object
+  strategy.VoteSignal:
+    enum:
+    - LONG
+    - SHORT
+    - NEUTRAL
+    type: string
+    x-enum-varnames:
+    - SignalLong
+    - SignalShort
+    - SignalNeutral
 info:
   contact: {}
   description: Market history cache, deterministic Price Action analysis, walk-forward
@@ -773,6 +983,47 @@ info:
   title: Tradebot API
   version: "1.0"
 paths:
+  /api/analyze:
+    get:
+      description: Aggregates DataSnapshot (OHLCV, HTF, Order Book, Derivatives, Metrics,
+        Macro Calendar), Price Action, Market Regime, and evaluates all 10 pluggable
+        strategies grouped by category.
+      parameters:
+      - description: Symbol query or exchange pair (e.g. SOLUSDT, BTCUSDT, GC=F, EURUSD=X)
+        in: query
+        name: symbol
+        required: true
+        type: string
+      - description: 'Candle interval (default: 1d)'
+        in: query
+        name: timeframe
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.AnalyzeResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "502":
+          description: Bad Gateway
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Multi-strategy signal analysis
+      tags:
+      - Analysis
   /api/backtest:
     post:
       consumes:

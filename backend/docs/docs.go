@@ -15,6 +15,65 @@ const docTemplate = `{
     "host": "{{.Host}}",
     "basePath": "{{.BasePath}}",
     "paths": {
+        "/api/analyze": {
+            "get": {
+                "description": "Aggregates DataSnapshot (OHLCV, HTF, Order Book, Derivatives, Metrics, Macro Calendar), Price Action, Market Regime, and evaluates all 10 pluggable strategies grouped by category.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Analysis"
+                ],
+                "summary": "Multi-strategy signal analysis",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Symbol query or exchange pair (e.g. SOLUSDT, BTCUSDT, GC=F, EURUSD=X)",
+                        "name": "symbol",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Candle interval (default: 1d)",
+                        "name": "timeframe",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.AnalyzeResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "502": {
+                        "description": "Bad Gateway",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/backtest": {
             "post": {
                 "description": "Replays cached candles chronologically with spread, fee, and slippage modeling and persists BacktestRuns \u0026 StrategyStats.",
@@ -991,6 +1050,44 @@ const docTemplate = `{
                 }
             }
         },
+        "handlers.AnalyzeResponse": {
+            "type": "object",
+            "properties": {
+                "categories": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/definitions/strategy.StrategyVote"
+                        }
+                    }
+                },
+                "consensus": {
+                    "$ref": "#/definitions/strategy.VoteConsensus"
+                },
+                "priceActionBias": {
+                    "$ref": "#/definitions/priceaction.Direction"
+                },
+                "regime": {
+                    "$ref": "#/definitions/strategy.RegimeResult"
+                },
+                "snapshot": {
+                    "$ref": "#/definitions/handlers.SnapshotSummary"
+                },
+                "symbol": {
+                    "$ref": "#/definitions/models.Symbol"
+                },
+                "timeframe": {
+                    "type": "string"
+                },
+                "votes": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/strategy.StrategyVote"
+                    }
+                }
+            }
+        },
         "handlers.BotPredictionsResponse": {
             "type": "object",
             "properties": {
@@ -1048,6 +1145,59 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/models.SearchResult"
                     }
+                }
+            }
+        },
+        "handlers.SnapshotSummary": {
+            "type": "object",
+            "properties": {
+                "candleCount": {
+                    "type": "integer"
+                },
+                "capturedAt": {
+                    "type": "string"
+                },
+                "fundingRate": {
+                    "type": "number"
+                },
+                "htfCandleCount": {
+                    "type": "integer"
+                },
+                "htfTimeframe": {
+                    "type": "string"
+                },
+                "latestClose": {
+                    "type": "number"
+                },
+                "latestOpenTime": {
+                    "type": "string"
+                },
+                "macroEvents": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.EconomicEvent"
+                    }
+                },
+                "macroEventsCount": {
+                    "type": "integer"
+                },
+                "metrics": {
+                    "$ref": "#/definitions/models.CoinMetrics"
+                },
+                "openInterest": {
+                    "type": "number"
+                },
+                "orderBookImbalance": {
+                    "type": "number"
+                },
+                "sourceErrors": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "spreadBps": {
+                    "type": "number"
                 }
             }
         },
@@ -1184,6 +1334,53 @@ const docTemplate = `{
                 }
             }
         },
+        "models.CoinMetrics": {
+            "type": "object",
+            "properties": {
+                "ath": {
+                    "type": "number"
+                },
+                "athChangePercentage": {
+                    "type": "number"
+                },
+                "athDate": {
+                    "type": "string"
+                },
+                "atl": {
+                    "type": "number"
+                },
+                "atlChangePercentage": {
+                    "type": "number"
+                },
+                "atlDate": {
+                    "type": "string"
+                },
+                "circulatingSupply": {
+                    "type": "number"
+                },
+                "coinGeckoId": {
+                    "type": "string"
+                },
+                "currency": {
+                    "type": "string"
+                },
+                "currentPrice": {
+                    "type": "number"
+                },
+                "exchangePair": {
+                    "type": "string"
+                },
+                "fetchedAt": {
+                    "type": "string"
+                },
+                "marketCap": {
+                    "type": "number"
+                },
+                "marketCapRank": {
+                    "type": "integer"
+                }
+            }
+        },
         "models.DatasetMeta": {
             "type": "object",
             "properties": {
@@ -1209,6 +1406,25 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "timeframe": {
+                    "type": "string"
+                }
+            }
+        },
+        "models.EconomicEvent": {
+            "type": "object",
+            "properties": {
+                "currency": {
+                    "description": "e.g. \"USD\", \"EUR\"",
+                    "type": "string"
+                },
+                "eventTime": {
+                    "type": "string"
+                },
+                "impact": {
+                    "description": "\"HIGH\", \"MEDIUM\", \"LOW\"",
+                    "type": "string"
+                },
+                "title": {
                     "type": "string"
                 }
             }
@@ -1889,6 +2105,158 @@ const docTemplate = `{
                     "type": "string"
                 }
             }
+        },
+        "strategy.Regime": {
+            "type": "string",
+            "enum": [
+                "TRENDING_UP",
+                "TRENDING_DOWN",
+                "RANGING",
+                "HIGH_VOLATILITY"
+            ],
+            "x-enum-varnames": [
+                "RegimeTrendingUp",
+                "RegimeTrendingDown",
+                "RegimeRanging",
+                "RegimeHighVolatility"
+            ]
+        },
+        "strategy.RegimeResult": {
+            "type": "object",
+            "properties": {
+                "adx": {
+                    "type": "number"
+                },
+                "atr": {
+                    "type": "number"
+                },
+                "atrPercentile": {
+                    "type": "number"
+                },
+                "ema200": {
+                    "type": "number"
+                },
+                "ema50": {
+                    "type": "number"
+                },
+                "ema50Slope": {
+                    "type": "number"
+                },
+                "minusDi": {
+                    "type": "number"
+                },
+                "plusDi": {
+                    "type": "number"
+                },
+                "regime": {
+                    "$ref": "#/definitions/strategy.Regime"
+                }
+            }
+        },
+        "strategy.StrategyCategory": {
+            "type": "string",
+            "enum": [
+                "technical",
+                "fundamental",
+                "quantitative",
+                "onchain"
+            ],
+            "x-enum-varnames": [
+                "CategoryTechnical",
+                "CategoryFundamental",
+                "CategoryQuantitative",
+                "CategoryOnChain"
+            ]
+        },
+        "strategy.StrategyVote": {
+            "type": "object",
+            "properties": {
+                "allowedRegimes": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/strategy.Regime"
+                    }
+                },
+                "category": {
+                    "$ref": "#/definitions/strategy.StrategyCategory"
+                },
+                "confidence": {
+                    "description": "0..100",
+                    "type": "number"
+                },
+                "descriptionFa": {
+                    "type": "string"
+                },
+                "entry": {
+                    "type": "number"
+                },
+                "expectedRR": {
+                    "type": "number"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "nameFa": {
+                    "type": "string"
+                },
+                "reasonFa": {
+                    "type": "string"
+                },
+                "regimeAllowed": {
+                    "type": "boolean"
+                },
+                "signal": {
+                    "$ref": "#/definitions/strategy.VoteSignal"
+                },
+                "stopLoss": {
+                    "type": "number"
+                },
+                "strategyId": {
+                    "type": "string"
+                },
+                "takeProfit": {
+                    "type": "number"
+                }
+            }
+        },
+        "strategy.VoteConsensus": {
+            "type": "object",
+            "properties": {
+                "averageConfidence": {
+                    "type": "number"
+                },
+                "longVotes": {
+                    "type": "integer"
+                },
+                "neutralVotes": {
+                    "type": "integer"
+                },
+                "shortVotes": {
+                    "type": "integer"
+                },
+                "signal": {
+                    "$ref": "#/definitions/strategy.VoteSignal"
+                },
+                "summaryFa": {
+                    "type": "string"
+                },
+                "totalVotes": {
+                    "type": "integer"
+                }
+            }
+        },
+        "strategy.VoteSignal": {
+            "type": "string",
+            "enum": [
+                "LONG",
+                "SHORT",
+                "NEUTRAL"
+            ],
+            "x-enum-varnames": [
+                "SignalLong",
+                "SignalShort",
+                "SignalNeutral"
+            ]
         }
     }
 }`

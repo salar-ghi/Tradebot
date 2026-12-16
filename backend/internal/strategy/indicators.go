@@ -312,3 +312,109 @@ func LatestVolumeZScore(candles []models.Candle, period int) (float64, bool) {
 	}
 	return VolumeZScore(candles, len(candles)-1, period)
 }
+
+// DonchianChannel computes rolling Highest High, Midpoint, and Lowest Low over `period` bars
+// aligned 1:1 with candles. Warmup elements before period-1 are math.NaN().
+func DonchianChannel(candles []models.Candle, period int) (upper, middle, lower []float64) {
+	n := len(candles)
+	upper = make([]float64, n)
+	middle = make([]float64, n)
+	lower = make([]float64, n)
+	for i := 0; i < n; i++ {
+		upper[i] = math.NaN()
+		middle[i] = math.NaN()
+		lower[i] = math.NaN()
+	}
+	if period <= 0 || n < period {
+		return upper, middle, lower
+	}
+	for i := period - 1; i < n; i++ {
+		hi := candles[i].High
+		lo := candles[i].Low
+		for j := i - period + 1; j <= i; j++ {
+			if candles[j].High > hi {
+				hi = candles[j].High
+			}
+			if candles[j].Low < lo {
+				lo = candles[j].Low
+			}
+		}
+		upper[i] = hi
+		lower[i] = lo
+		middle[i] = (hi + lo) / 2.0
+	}
+	return upper, middle, lower
+}
+
+// KeltnerChannel computes EMA middle line and ATR-based Upper/Lower bands aligned 1:1 with candles.
+func KeltnerChannel(candles []models.Candle, emaPeriod, atrPeriod int, mult float64) (upper, middle, lower []float64) {
+	n := len(candles)
+	upper = make([]float64, n)
+	middle = EMACloses(candles, emaPeriod)
+	lower = make([]float64, n)
+	atr := ATRSeries(candles, atrPeriod)
+	for i := 0; i < n; i++ {
+		upper[i] = math.NaN()
+		lower[i] = math.NaN()
+		if !math.IsNaN(middle[i]) && !math.IsNaN(atr[i]) {
+			upper[i] = middle[i] + mult*atr[i]
+			lower[i] = middle[i] - mult*atr[i]
+		}
+	}
+	return upper, middle, lower
+}
+
+// SessionVWAP computes typical-price volume-weighted average price and standard deviation
+// over the current UTC day (when >= 4 intraday bars exist) or trailing 24 bars otherwise.
+// Returns hasVolume=false when cumulative volume is zero (e.g. FX/Gold feeds without tick volume).
+func SessionVWAP(candles []models.Candle) (vwap, stdDev float64, hasVolume bool) {
+	n := len(candles)
+	if n == 0 {
+		return 0, 0, false
+	}
+
+	lastDate := candles[n-1].OpenTime.UTC().Format("2006-01-02")
+	dayStart := n
+	for i := n - 1; i >= 0; i-- {
+		if candles[i].OpenTime.UTC().Format("2006-01-02") == lastDate {
+			dayStart = i
+		} else {
+			break
+		}
+	}
+
+	start := dayStart
+	if n-dayStart < 4 {
+		start = n - 24
+		if start < 0 {
+			start = 0
+		}
+	}
+
+	var sumPV, sumPV2, sumVol float64
+	for i := start; i < n; i++ {
+		vol := candles[i].Volume
+		if vol <= 0 {
+			continue
+		}
+		tp := (candles[i].High + candles[i].Low + candles[i].Close) / 3.0
+		sumVol += vol
+		sumPV += tp * vol
+		sumPV2 += tp * tp * vol
+	}
+	if sumVol <= 0 {
+		return 0, 0, false
+	}
+
+	vwap = sumPV / sumVol
+	variance := math.Max(0, sumPV2/sumVol-vwap*vwap)
+	stdDev = math.Sqrt(variance)
+	if stdDev <= 1e-12 {
+		if atr, ok := ATR(candles, 14); ok && atr > 0 {
+			stdDev = 0.5 * atr
+		} else {
+			stdDev = math.Max(1e-6, vwap*0.002)
+		}
+	}
+	return vwap, stdDev, true
+}

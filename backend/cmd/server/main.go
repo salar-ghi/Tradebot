@@ -65,6 +65,7 @@ func main() {
 	api := handlers.NewAPI(historySvc)
 	api.SetBot(botEngine)
 	api.SetStreamHub(streamHub)
+	api.SetDataService(dataSvc)
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -96,6 +97,7 @@ func main() {
 		r.Get("/api/history", api.History)
 		r.Get("/api/metrics", api.Metrics)
 		r.Get("/api/price-action", api.PriceAction)
+		r.Get("/api/analyze", api.Analyze)
 		r.Post("/api/backtest", api.RunBacktest)
 		r.Get("/api/backtest/runs", api.BacktestRuns)
 		r.Get("/api/bot/status", api.BotStatus)

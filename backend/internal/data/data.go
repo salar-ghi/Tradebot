@@ -9,7 +9,6 @@ import (
 
 	"tradebot/internal/market"
 	"tradebot/internal/models"
-	"tradebot/internal/strategy"
 )
 
 // DataSnapshot is an immutable, pre-fetched multi-source market snapshot passed to strategies
@@ -199,7 +198,7 @@ func (s *Service) GetSnapshot(ctx context.Context, symbolQuery, timeframe string
 	}()
 
 	// 1b. Supervisory HTF OHLCV when timeframe maps cleanly (e.g. 15m -> 4h, 1h -> 1d).
-	if htfTF, hasHTF := strategy.HigherTimeframeFor(tf); hasHTF {
+	if htfTF, hasHTF := higherTimeframeFor(tf); hasHTF {
 		snap.HTFTimeframe = htfTF
 		wg.Add(1)
 		go func() {
@@ -345,4 +344,19 @@ func cloneSnapshot(in DataSnapshot) DataSnapshot {
 		}
 	}
 	return out
+}
+
+func higherTimeframeFor(tf string) (string, bool) {
+	switch tf {
+	case "15m":
+		return "4h", true
+	case "1h":
+		return "1d", true
+	case "30m":
+		return "4h", false
+	case "5m":
+		return "1h", false
+	default:
+		return "", false
+	}
 }

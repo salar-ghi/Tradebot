@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"tradebot/internal/data"
 	"tradebot/internal/engine"
 	"tradebot/internal/market"
 	"tradebot/internal/models"
@@ -20,6 +21,7 @@ type API struct {
 	history *service.HistoryService
 	bot     *engine.Engine
 	stream  *market.StreamHub
+	data    data.DataService
 }
 
 type ErrorResponse struct {
@@ -56,6 +58,10 @@ func NewAPI(history *service.HistoryService) *API {
 
 func (a *API) SetBot(bot *engine.Engine) {
 	a.bot = bot
+}
+
+func (a *API) SetDataService(ds data.DataService) {
+	a.data = ds
 }
 
 // Health godoc
