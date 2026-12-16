@@ -196,13 +196,21 @@ export function TokenStrategyLab({
   const [streamConnected, setStreamConnected] = useState(false);
   const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string | null>(null);
 
+  const [metaError, setMetaError] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [lastValFailedAction, setLastValFailedAction] = useState<"load" | "run">("load");
   const [loading, setLoading] = useState(false);
   const [validating, setValidating] = useState(false);
   const [loadingRuns, setLoadingRuns] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const reqSeqRef = useRef(0);
+  const activeNonSilentRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const runsSeqRef = useRef(0);
+  const runsAbortRef = useRef<AbortController | null>(null);
+  const valSeqRef = useRef(0);
+  const valAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setSymbolInput(symbol);
@@ -225,42 +233,102 @@ export function TokenStrategyLab({
       const cleanSym = targetSym.trim();
       if (!cleanSym) return;
 
+      // Never allow a silent 15s/SSE tick to abort an active user-initiated load or trap loading=true.
+      if (opts.silent && activeNonSilentRef.current !== null) {
+        return;
+      }
+
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
       const seq = ++reqSeqRef.current;
 
       if (!opts.silent) {
+        activeNonSilentRef.current = seq;
         setLoading(true);
         setError(null);
+        setMetaError(null);
       }
 
       const includeRuns = opts.includeValidationRuns ?? true;
       try {
-        const [ana, meta, runsRes] = await Promise.all([
+        const [anaRes, metaRes, runsSettled] = await Promise.allSettled([
           fetchAnalyze(cleanSym, targetTF, controller.signal),
           fetchMetaDecision(cleanSym, targetTF, controller.signal),
           includeRuns
             ? fetchValidationRuns(
                 { symbol: cleanSym, timeframe: targetTF, limit: 40 },
                 controller.signal
-              ).catch((runsErr) => {
-                if (isAbortError(runsErr)) throw runsErr;
-                return { runs: [] as ValidationRunView[] };
-              })
+              )
             : Promise.resolve(null),
         ]);
 
         if (controller.signal.aborted || reqSeqRef.current !== seq) {
           return;
         }
-        setAnalysis(ana);
-        setMetaDecision(meta);
-        if (runsRes !== null) {
-          setValidationRuns(runsRes.runs ?? []);
+
+        const anaRejected =
+          anaRes.status === "rejected" && isAbortError(anaRes.reason);
+        const metaRejected =
+          metaRes.status === "rejected" && isAbortError(metaRes.reason);
+        if (anaRejected || metaRejected) {
+          return;
         }
-        setLastUpdatedLabel(fmtClock(new Date()));
-        setError(null);
+
+        const errors: string[] = [];
+        if (anaRes.status === "fulfilled") {
+          setAnalysis(anaRes.value);
+        } else {
+          if (!opts.silent) {
+            setAnalysis(null);
+          }
+          const msg =
+            anaRes.reason instanceof Error
+              ? anaRes.reason.message
+              : "خطا در تحلیل ۱۰ استراتژی";
+          errors.push(`تحلیل استراتژی‌ها: ${msg}`);
+        }
+
+        if (metaRes.status === "fulfilled") {
+          setMetaDecision(metaRes.value);
+          setMetaError(null);
+        } else {
+          if (!opts.silent) {
+            setMetaDecision(null);
+          }
+          const msg =
+            metaRes.reason instanceof Error
+              ? metaRes.reason.message
+              : "خطا در تصمیم متا-استراتژی";
+          setMetaError(msg);
+          errors.push(`متا-استراتژی: ${msg}`);
+        }
+
+        if (includeRuns) {
+          if (runsSettled.status === "fulfilled" && runsSettled.value !== null) {
+            setValidationRuns(runsSettled.value.runs ?? []);
+            setValidationError(null);
+          } else if (
+            runsSettled.status === "rejected" &&
+            !isAbortError(runsSettled.reason)
+          ) {
+            const msg =
+              runsSettled.reason instanceof Error
+                ? runsSettled.reason.message
+                : "خطا در دریافت گزارش‌های اعتبارسنجی";
+            setLastValFailedAction("load");
+            setValidationError(msg);
+          }
+        }
+
+        if (errors.length > 0) {
+          if (!opts.silent) {
+            setError(errors.join(" | "));
+          }
+        } else {
+          setError(null);
+          setLastUpdatedLabel(fmtClock(new Date()));
+        }
       } catch (err) {
         if (controller.signal.aborted || reqSeqRef.current !== seq || isAbortError(err)) {
           return;
@@ -269,7 +337,10 @@ export function TokenStrategyLab({
           setError(err instanceof Error ? err.message : "خطا در تحلیل چنداستراتژی توکن");
         }
       } finally {
-        if (!opts.silent && reqSeqRef.current === seq) {
+        if (activeNonSilentRef.current === seq) {
+          activeNonSilentRef.current = null;
+          setLoading(false);
+        } else if (!opts.silent && activeNonSilentRef.current === null) {
           setLoading(false);
         }
       }
@@ -277,11 +348,19 @@ export function TokenStrategyLab({
     []
   );
 
-  // Initial load + reload on symbol/timeframe switch, aborting stale requests cleanly.
+  // Initial load + reload on symbol/timeframe switch, aborting all stale lab & validation requests.
   useEffect(() => {
     void loadLabData(symbol, timeframe, { silent: false, includeValidationRuns: true });
     return () => {
       abortRef.current?.abort();
+      runsAbortRef.current?.abort();
+      runsSeqRef.current += 1;
+      valAbortRef.current?.abort();
+      valSeqRef.current += 1;
+      activeNonSilentRef.current = null;
+      setLoading(false);
+      setLoadingRuns(false);
+      setValidating(false);
     };
   }, [loadLabData, symbol, timeframe]);
 
@@ -338,34 +417,75 @@ export function TokenStrategyLab({
   }, [autoLive, loadLabData, symbol, timeframe]);
 
   const handleLoadValidationRuns = async () => {
+    runsAbortRef.current?.abort();
+    const controller = new AbortController();
+    runsAbortRef.current = controller;
+    const seq = ++runsSeqRef.current;
+
     setLoadingRuns(true);
-    setError(null);
+    setValidationError(null);
     try {
-      const res = await fetchValidationRuns({ symbol, timeframe, limit: 40 });
+      const res = await fetchValidationRuns(
+        { symbol, timeframe, limit: 40 },
+        controller.signal
+      );
+      if (controller.signal.aborted || runsSeqRef.current !== seq) {
+        return;
+      }
       setValidationRuns(res.runs ?? []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "خطا در دریافت گزارش‌های اعتبارسنجی");
+      if (controller.signal.aborted || runsSeqRef.current !== seq || isAbortError(err)) {
+        return;
+      }
+      const msg =
+        err instanceof Error ? err.message : "خطا در دریافت گزارش‌های اعتبارسنجی";
+      setLastValFailedAction("load");
+      setValidationError(msg);
+      setError(msg);
     } finally {
-      setLoadingRuns(false);
+      if (runsSeqRef.current === seq) {
+        setLoadingRuns(false);
+      }
     }
   };
 
   const handleRunValidation = async () => {
+    valAbortRef.current?.abort();
+    const controller = new AbortController();
+    valAbortRef.current = controller;
+    const seq = ++valSeqRef.current;
+
     setValidating(true);
+    setValidationError(null);
     setError(null);
     try {
       await runValidation({ symbol, timeframe, folds: 3 });
+      if (controller.signal.aborted || valSeqRef.current !== seq) {
+        return;
+      }
       const [runsRes, updatedMeta] = await Promise.all([
-        fetchValidationRuns({ symbol, timeframe, limit: 40 }),
-        fetchMetaDecision(symbol, timeframe),
+        fetchValidationRuns({ symbol, timeframe, limit: 40 }, controller.signal),
+        fetchMetaDecision(symbol, timeframe, controller.signal),
       ]);
+      if (controller.signal.aborted || valSeqRef.current !== seq) {
+        return;
+      }
       setValidationRuns(runsRes.runs ?? []);
       setMetaDecision(updatedMeta);
+      setMetaError(null);
       setLastUpdatedLabel(fmtClock(new Date()));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "خطا در اجرای اعتبارسنجی آماری");
+      if (controller.signal.aborted || valSeqRef.current !== seq || isAbortError(err)) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : "خطا در اجرای اعتبارسنجی آماری";
+      setLastValFailedAction("run");
+      setValidationError(msg);
+      setError(msg);
     } finally {
-      setValidating(false);
+      if (valSeqRef.current === seq) {
+        setValidating(false);
+      }
     }
   };
 
@@ -387,6 +507,27 @@ export function TokenStrategyLab({
     }
     return out;
   }, [validationRuns]);
+
+  const valByStrategy = useMemo(() => {
+    const map = new Map<string, ValidationRunView>();
+    for (const r of latestValidationByStrategy) {
+      map.set(r.strategyId, r);
+    }
+    return map;
+  }, [latestValidationByStrategy]);
+
+  const activePairs = useMemo(() => {
+    const snapSym = (analysis?.snapshot as { symbol?: { exchangePair?: string } } | undefined)
+      ?.symbol?.exchangePair;
+    return new Set(
+      [
+        symbol.trim().toUpperCase(),
+        analysis?.symbol?.exchangePair?.toUpperCase(),
+        snapSym?.toUpperCase(),
+        metaDecision?.symbol?.exchangePair?.toUpperCase(),
+      ].filter((x): x is string => Boolean(x))
+    );
+  }, [analysis, metaDecision, symbol]);
 
   const trustedStrategies = useMemo(
     () => (metaDecision?.strategies ?? []).filter((s) => s.status === "TRUSTED"),
@@ -503,7 +644,7 @@ export function TokenStrategyLab({
                 key={qSym}
                 type="button"
                 size="sm"
-                variant={symbol.toUpperCase() === qSym ? "default" : "outline"}
+                variant={activePairs.has(qSym) ? "default" : "outline"}
                 onClick={() => {
                   setSymbolInput(qSym);
                   updateSymbol(qSym);
@@ -522,7 +663,9 @@ export function TokenStrategyLab({
                   type="button"
                   size="sm"
                   variant={
-                    symbol.toUpperCase() === cs.symbol.exchangePair ? "default" : "outline"
+                    activePairs.has(cs.symbol.exchangePair.toUpperCase())
+                      ? "default"
+                      : "outline"
                   }
                   onClick={() => {
                     setSymbolInput(cs.symbol.exchangePair);
@@ -536,8 +679,32 @@ export function TokenStrategyLab({
           </div>
 
           {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-              {error}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+              <span>خطا: {error}</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  void loadLabData(symbol, timeframe, {
+                    silent: false,
+                    includeValidationRuns: true,
+                  })
+                }
+                className="h-7 gap-1 border-red-300 bg-white text-xs text-red-700 hover:bg-red-100"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                تلاش مجدد
+              </Button>
+            </div>
+          )}
+
+          {snap?.sourceErrors && Object.keys(snap.sourceErrors).length > 0 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              هشدار برخی منابع داده:{" "}
+              {Object.entries(snap.sourceErrors)
+                .map(([src, msg]) => `${src}: ${msg}`)
+                .join(" | ")}
             </div>
           )}
         </CardContent>
@@ -656,7 +823,8 @@ export function TokenStrategyLab({
       <div className="grid gap-4 lg:grid-cols-2">
         {CATEGORY_META.map((cat) => {
           const Icon = cat.icon;
-          const votes: StrategyVote[] = analysis?.categories?.[cat.key] ?? [];
+          const votes: StrategyVote[] =
+            analysis?.categories?.[cat.key] ?? metaDecision?.categories?.[cat.key] ?? [];
           return (
             <Card key={cat.key} className="flex flex-col">
               <CardHeader className="border-b border-slate-100 pb-3">
@@ -685,13 +853,50 @@ export function TokenStrategyLab({
                     در حال ارزیابی استراتژی‌ها...
                   </div>
                 ) : votes.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-slate-500">
-                    داده‌ای برای این دسته ثبت نشده است.
-                  </p>
+                  <div className="flex flex-col items-center gap-2 py-6 text-center text-xs text-slate-500">
+                    <span>
+                      {error
+                        ? `خطا در دریافت داده‌های این دسته: ${error}`
+                        : "داده‌ای برای این دسته ثبت نشده است."}
+                    </span>
+                    {error && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          void loadLabData(symbol, timeframe, {
+                            silent: false,
+                            includeValidationRuns: true,
+                          })
+                        }
+                        className="h-7 gap-1 text-xs"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        تلاش مجدد
+                      </Button>
+                    )}
+                  </div>
                 ) : (
                   votes.map((v) => {
                     const sd = metaByStrategy.get(v.strategyId);
+                    const valRun = valByStrategy.get(v.strategyId);
                     const confPct = normalizeConfidencePct(v.confidence);
+                    const hasOnChainError =
+                      v.category === "onchain" &&
+                      Boolean(
+                        snap?.sourceErrors?.funding_rate ||
+                          snap?.sourceErrors?.open_interest ||
+                          snap?.sourceErrors?.order_book
+                      );
+                    const isErrorState = Boolean(metaError) || (hasOnChainError && confPct === 0);
+                    const isApproved = !isErrorState && sd?.status === "TRUSTED";
+                    const rejectionText =
+                      sd && sd.status === "DISABLED"
+                        ? sd.reasonFa
+                        : valRun && !valRun.approved
+                          ? valRun.rejectionReasonFa
+                          : "";
                     return (
                       <div
                         key={v.strategyId}
@@ -711,16 +916,30 @@ export function TokenStrategyLab({
 
                           <div className="flex flex-wrap items-center gap-1.5">
                             {signalBadge(v.signal)}
-                            {sd && (
+                            {isErrorState ? (
                               <Badge
-                                variant={sd.status === "TRUSTED" ? "info" : "outline"}
+                                variant="outline"
+                                className="gap-1 border-amber-300 bg-amber-100 text-amber-900"
+                              >
+                                خطا
+                              </Badge>
+                            ) : isApproved ? (
+                              <Badge
+                                variant="success"
+                                className="gap-1 border-emerald-200 bg-emerald-100 text-emerald-800"
+                              >
+                                تأیید شده
+                              </Badge>
+                            ) : (
+                              <Badge
+                                variant="outline"
                                 className={
-                                  sd.status === "TRUSTED"
-                                    ? "gap-1 border-emerald-200 bg-emerald-50 text-emerald-800"
-                                    : "gap-1 border-slate-200 bg-white text-slate-500"
+                                  valRun && !valRun.approved
+                                    ? "gap-1 border-red-200 bg-red-50 text-red-700"
+                                    : "gap-1 border-slate-200 bg-white text-slate-600"
                                 }
                               >
-                                {sd.status === "TRUSTED" ? "مورد اعتماد" : "غیرفعال"}
+                                رد شده
                               </Badge>
                             )}
                           </div>
@@ -750,6 +969,16 @@ export function TokenStrategyLab({
                         <p className="mt-2 text-xs leading-relaxed text-slate-700">
                           {v.reasonFa}
                         </p>
+
+                        {metaError ? (
+                          <p className="mt-1.5 rounded border border-amber-200 bg-amber-50/70 px-2 py-1 text-[11px] leading-relaxed text-amber-900">
+                            خطای متا-استراتژی: {metaError}
+                          </p>
+                        ) : rejectionText ? (
+                          <p className="mt-1.5 rounded border border-slate-200/80 bg-white/80 px-2 py-1 text-[11px] leading-relaxed text-slate-600">
+                            {rejectionText}
+                          </p>
+                        ) : null}
                       </div>
                     );
                   })
@@ -962,6 +1191,26 @@ export function TokenStrategyLab({
               </Badge>
             </div>
 
+            {validationError && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                <span>خطا در آزمون/گزارش آماری: {validationError}</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    void (lastValFailedAction === "run"
+                      ? handleRunValidation()
+                      : handleLoadValidationRuns())
+                  }
+                  className="h-7 gap-1 border-red-300 bg-white text-xs text-red-700 hover:bg-red-100"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  تلاش مجدد
+                </Button>
+              </div>
+            )}
+
             {latestValidationByStrategy.length === 0 ? (
               <div className="flex items-center gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-xs text-slate-600">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
@@ -1026,7 +1275,7 @@ export function TokenStrategyLab({
                             <TableCell
                               dir="ltr"
                               className={`text-right font-mono text-xs font-semibold ${
-                                run.oosSharpe > 1.5 ? "text-emerald-700" : "text-red-600"
+                                run.oosSharpe >= 1.5 ? "text-emerald-700" : "text-red-600"
                               }`}
                             >
                               {fmtNum(run.oosSharpe, 2)}
@@ -1034,7 +1283,7 @@ export function TokenStrategyLab({
                             <TableCell
                               dir="ltr"
                               className={`text-right font-mono text-xs font-semibold ${
-                                run.oosProfitFactor > 1.3 ? "text-emerald-700" : "text-red-600"
+                                run.oosProfitFactor >= 1.3 ? "text-emerald-700" : "text-red-600"
                               }`}
                             >
                               {fmtNum(run.oosProfitFactor, 2)}

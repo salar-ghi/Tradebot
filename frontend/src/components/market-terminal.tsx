@@ -149,6 +149,8 @@ export function MarketTerminal({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [chartHeight, setChartHeight] = useState<number>(640);
   const [suggestions, setSuggestions] = useState<SearchResult[]>([]);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const [cached, setCached] = useState<SymbolSummary[]>([]);
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [liveConnected, setLiveConnected] = useState(false);
@@ -216,7 +218,8 @@ export function MarketTerminal({
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
       if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
-        setSuggestions([]);
+        setSuggestionsOpen(false);
+        setHighlightedIndex(-1);
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -235,6 +238,8 @@ export function MarketTerminal({
     const trimmed = query.trim();
     if (!trimmed) {
       setSuggestions([]);
+      setSuggestionsOpen(false);
+      setHighlightedIndex(-1);
       return;
     }
     const seq = ++searchSeqRef.current;
@@ -242,11 +247,16 @@ export function MarketTerminal({
       try {
         const res = await searchSymbols(trimmed);
         if (!skipSearchRef.current && searchSeqRef.current === seq) {
-          setSuggestions(res.results.slice(0, 8));
+          const next = res.results.slice(0, 8);
+          setSuggestions(next);
+          setSuggestionsOpen(next.length > 0);
+          setHighlightedIndex(-1);
         }
       } catch {
         if (!skipSearchRef.current && searchSeqRef.current === seq) {
           setSuggestions([]);
+          setSuggestionsOpen(false);
+          setHighlightedIndex(-1);
         }
       }
     }, 250);
@@ -317,6 +327,8 @@ export function MarketTerminal({
       skipSearchRef.current = true;
       searchSeqRef.current += 1;
       setSuggestions([]);
+      setSuggestionsOpen(false);
+      setHighlightedIndex(-1);
       setLoading(true);
       setError(null);
       try {
@@ -324,6 +336,8 @@ export function MarketTerminal({
         skipSearchRef.current = true;
         searchSeqRef.current += 1;
         setSuggestions([]);
+        setSuggestionsOpen(false);
+        setHighlightedIndex(-1);
         setHistory(data);
         const initialClose = data.candles?.length ? data.candles[data.candles.length - 1].close : null;
         livePriceRef.current = initialClose;
@@ -394,6 +408,19 @@ export function MarketTerminal({
     hasCustomHeightRef.current = false;
     setChartHeight(getDefaultChartHeight());
   }, []);
+
+  const handleSelectSuggestion = useCallback(
+    (s: SearchResult) => {
+      skipSearchRef.current = true;
+      searchSeqRef.current += 1;
+      setQuery(s.displayName);
+      setSuggestions([]);
+      setSuggestionsOpen(false);
+      setHighlightedIndex(-1);
+      void loadHistory(s.queryName || s.exchangePair, timeframe, false);
+    },
+    [loadHistory, timeframe]
+  );
 
   const onSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -511,43 +538,84 @@ export function MarketTerminal({
         <form onSubmit={onSubmit} className="flex flex-col gap-3 lg:flex-row lg:items-end">
           <div ref={searchBoxRef} className="relative flex-1">
             <label className="mb-1.5 block text-xs font-medium text-slate-500">نماد معاملاتی</label>
-            <div dir="ltr" className="relative">
+            <div className="relative">
               <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <Input
-                dir="ltr"
+                dir="auto"
                 value={query}
                 onFocus={() => {
                   if (blurTimerRef.current) {
                     clearTimeout(blurTimerRef.current);
                     blurTimerRef.current = null;
                   }
+                  if (query.trim().length > 0 && suggestions.length > 0) {
+                    setSuggestionsOpen(true);
+                  }
                 }}
                 onBlur={() => {
                   if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
                   blurTimerRef.current = setTimeout(() => {
-                    setSuggestions([]);
+                    setSuggestionsOpen(false);
+                    setHighlightedIndex(-1);
                   }, 150);
                 }}
                 onChange={(e) => {
                   skipSearchRef.current = false;
                   setQuery(e.target.value);
+                  setHighlightedIndex(-1);
                 }}
                 onKeyDown={(e) => {
+                  if (!suggestionsOpen || suggestions.length === 0) {
+                    if (e.key === "Escape") {
+                      setSuggestionsOpen(false);
+                      setHighlightedIndex(-1);
+                    }
+                    return;
+                  }
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setHighlightedIndex((prev) =>
+                      prev < suggestions.length - 1 ? prev + 1 : 0
+                    );
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setHighlightedIndex((prev) =>
+                      prev > 0 ? prev - 1 : suggestions.length - 1
+                    );
+                    return;
+                  }
+                  if (e.key === "Enter" && highlightedIndex >= 0 && highlightedIndex < suggestions.length) {
+                    e.preventDefault();
+                    handleSelectSuggestion(suggestions[highlightedIndex]);
+                    return;
+                  }
                   if (e.key === "Escape") {
-                    setSuggestions([]);
+                    e.preventDefault();
+                    setSuggestionsOpen(false);
+                    setHighlightedIndex(-1);
                   }
                 }}
                 placeholder="مثلاً solana، طلا، GC=F، EURUSD=X یا ETHUSDT..."
-                className="ps-9"
+                className="ps-9 pe-9 text-start"
                 autoComplete="off"
+                role="combobox"
+                aria-expanded={suggestionsOpen && suggestions.length > 0}
+                aria-autocomplete="list"
               />
             </div>
-            {suggestions.length > 0 && (
-              <div className="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg">
-                {suggestions.map((s) => (
+            {suggestionsOpen && suggestions.length > 0 && (
+              <div
+                role="listbox"
+                className="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg"
+              >
+                {suggestions.map((s, idx) => (
                   <button
                     key={`${s.exchangePair}-${s.queryName}`}
                     type="button"
+                    role="option"
+                    aria-selected={idx === highlightedIndex}
                     onMouseDown={(e) => {
                       e.preventDefault();
                       if (blurTimerRef.current) {
@@ -555,14 +623,13 @@ export function MarketTerminal({
                         blurTimerRef.current = null;
                       }
                     }}
-                    className="flex w-full items-center justify-between px-3 py-2 text-right text-sm hover:bg-slate-50"
-                    onClick={() => {
-                      skipSearchRef.current = true;
-                      searchSeqRef.current += 1;
-                      setQuery(s.displayName);
-                      setSuggestions([]);
-                      void loadHistory(s.queryName || s.exchangePair, timeframe, false);
-                    }}
+                    onMouseEnter={() => setHighlightedIndex(idx)}
+                    className={`flex w-full items-center justify-between px-3 py-2 text-right text-sm transition-colors ${
+                      idx === highlightedIndex
+                        ? "bg-emerald-50 text-emerald-950"
+                        : "hover:bg-slate-50"
+                    }`}
+                    onClick={() => handleSelectSuggestion(s)}
                   >
                     <span className="font-medium text-slate-800">{s.displayName}</span>
                     <span dir="ltr" className="text-xs text-slate-500">
