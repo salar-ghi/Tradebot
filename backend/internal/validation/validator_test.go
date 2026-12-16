@@ -9,6 +9,8 @@ import (
 	"tradebot/internal/data"
 	"tradebot/internal/db"
 	"tradebot/internal/models"
+	"tradebot/internal/priceaction"
+	"tradebot/internal/strategy"
 )
 
 type memValStore struct {
@@ -270,5 +272,111 @@ func TestValidateAndSave_PersistsWalkForwardAndExplainFA(t *testing.T) {
 	}
 	if views[0].StrategyID != "donchian_breakout" || views[0].Result.ExplainFA.MonteCarlo == "" {
 		t.Fatalf("unexpected persisted view: %+v", views[0])
+	}
+}
+
+func TestEvalTargetAt_EnforcesPluggableRegimeAllowed(t *testing.T) {
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	candles := makeOscillatingSeries(30, start)
+	// Last bar closes decisively above the 20-bar Donchian upper channel so donchian_breakout emits LONG.
+	last := candles[len(candles)-1]
+	candles[len(candles)-1].Close = last.Close + 25.0
+	candles[len(candles)-1].High = candles[len(candles)-1].Close + 1.0
+
+	sym := models.Symbol{ID: 1, ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	targets, err := resolveValidationTargets("donchian_breakout")
+	if err != nil {
+		t.Fatalf("resolveValidationTargets: %v", err)
+	}
+	cfg := DefaultConfig(models.AssetCrypto)
+
+	pa := priceaction.AnalyzeDefault(candles, "1h")
+
+	// Allowed regime (TRENDING_UP) emits trade signal.
+	allowedBC := &precomputedBar{
+		window:    candles,
+		regimeRes: strategy.RegimeResult{Regime: strategy.RegimeTrendingUp, ATR: 1.5},
+		pa:        pa,
+	}
+	dir, _, _, ok := evalTargetAt(sym, "1h", "4h", last.OpenTime, allowedBC, targets[0], cfg)
+	if !ok || dir != strategy.DirectionLong {
+		t.Fatalf("expected LONG trade in allowed regime TRENDING_UP, got ok=%v dir=%s", ok, dir)
+	}
+
+	// Disallowed regime (HIGH_VOLATILITY) must be rejected before simulation.
+	blockedBC := &precomputedBar{
+		window:    candles,
+		regimeRes: strategy.RegimeResult{Regime: strategy.RegimeHighVolatility, ATR: 1.5},
+		pa:        pa,
+	}
+	_, _, _, blockedOK := evalTargetAt(sym, "1h", "4h", last.OpenTime, blockedBC, targets[0], cfg)
+	if blockedOK {
+		t.Fatalf("expected out-of-regime signal in HIGH_VOLATILITY to be blocked by PluggableRegimeAllowed")
+	}
+}
+
+func TestValidateAndSave_BoundsFoldsBetween3And8(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	candles := makeOscillatingSeries(600, start)
+	sym := models.Symbol{ID: 7, QueryName: "solana", DisplayName: "سولانا", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+
+	cases := []struct {
+		reqFolds  int
+		wantFolds int
+	}{
+		{reqFolds: 1, wantFolds: 3},
+		{reqFolds: 2, wantFolds: 3},
+		{reqFolds: 5, wantFolds: 5},
+		{reqFolds: 12, wantFolds: 8},
+	}
+
+	for _, tc := range cases {
+		store := &memValStore{sym: &sym}
+		ds := &memDataSvc{snap: &data.DataSnapshot{Symbol: sym, Timeframe: "1h", CapturedAt: start.Add(600 * time.Hour), Candles: candles}}
+		svc := NewService(ds, store)
+
+		resp, err := svc.ValidateAndSave(ctx, ValidateRequest{
+			Symbol:     "SOLUSDT",
+			Timeframe:  "1h",
+			StrategyID: "donchian_breakout",
+			Folds:      tc.reqFolds,
+		})
+		if err != nil {
+			t.Fatalf("Folds=%d ValidateAndSave failed: %v", tc.reqFolds, err)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].FoldsCount != tc.wantFolds || len(resp.Results[0].Folds) != tc.wantFolds {
+			t.Fatalf("req.Folds=%d -> got FoldsCount=%d len(Folds)=%d, want %d", tc.reqFolds, resp.Results[0].FoldsCount, len(resp.Results[0].Folds), tc.wantFolds)
+		}
+		if store.runs[0].Folds != tc.wantFolds {
+			t.Fatalf("req.Folds=%d -> persisted Folds=%d, want %d", tc.reqFolds, store.runs[0].Folds, tc.wantFolds)
+		}
+	}
+}
+
+func TestValidateStrategy_RequiresLiveTelemetry(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	candles := makeOscillatingSeries(480, start)
+	sym := models.Symbol{ID: 1, ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+
+	liveIDs := []string{"funding_oi_sentiment", "onchain_activity_spike", "macro_news_filter"}
+	for _, id := range liveIDs {
+		res, err := ValidateStrategy(ctx, sym, "1h", candles, nil, id, DefaultConfig(models.AssetCrypto))
+		if err != nil {
+			t.Fatalf("ValidateStrategy(%s) failed: %v", id, err)
+		}
+		if !res.RequiresLiveTelemetry {
+			t.Fatalf("expected RequiresLiveTelemetry=true for %s", id)
+		}
+		if res.Status != StatusLivePaperRequired {
+			t.Fatalf("expected Status=LIVE_PAPER_REQUIRED for %s, got %q", id, res.Status)
+		}
+		if res.ExplanationFA == "" || res.ExplainFA.Verdict == "" {
+			t.Fatalf("expected non-empty Persian ExplanationFA for %s, got %+v", id, res)
+		}
+		if strings.Contains(res.RejectionReasonFA, "کمتر از حداقل استاندارد") || res.RejectionReasonFA != "" {
+			t.Fatalf("expected live-telemetry strategy %s not to fail with oosSampleSize=0 rejection, got %q", id, res.RejectionReasonFA)
+		}
 	}
 }

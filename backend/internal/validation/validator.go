@@ -31,6 +31,17 @@ const (
 	GateMinProfitFactor    = 1.3
 	GateMinSampleSize      = 30
 	GateMaxMonteCarloP95DD = 15.0
+
+	MinValidationFolds = 3
+	MaxValidationFolds = 8
+)
+
+type ValidationStatus string
+
+const (
+	StatusApproved          ValidationStatus = "APPROVED"
+	StatusRejected          ValidationStatus = "REJECTED"
+	StatusLivePaperRequired ValidationStatus = "LIVE_PAPER_REQUIRED"
 )
 
 type Store interface {
@@ -137,25 +148,28 @@ type ExplainFA struct {
 }
 
 type ValidationResult struct {
-	RunID             int64              `json:"runId,omitempty"`
-	Symbol            models.Symbol      `json:"symbol"`
-	Timeframe         string             `json:"timeframe"`
-	StrategyID        string             `json:"strategyId"`
-	StrategyName      string             `json:"strategyName"`
-	StrategyNameFA    string             `json:"strategyNameFa"`
-	Category          string             `json:"category"`
-	CandleCount       int                `json:"candleCount"`
-	FoldsCount        int                `json:"foldsCount"`
-	CostModel         backtest.CostModel `json:"costModel"`
-	InSample          WindowMetrics      `json:"inSample"`
-	OutOfSample       WindowMetrics      `json:"outOfSample"`
-	Folds             []FoldResult       `json:"folds"`
-	MonteCarlo        MonteCarloSummary  `json:"monteCarlo"`
-	Gate              ApprovalGateResult `json:"gate"`
-	Approved          bool               `json:"approved"`
-	RejectionReasonFA string             `json:"rejectionReasonFa"`
-	ExplainFA         ExplainFA          `json:"explainFa"`
-	CreatedAt         time.Time          `json:"createdAt"`
+	RunID                 int64              `json:"runId,omitempty"`
+	Symbol                models.Symbol      `json:"symbol"`
+	Timeframe             string             `json:"timeframe"`
+	StrategyID            string             `json:"strategyId"`
+	StrategyName          string             `json:"strategyName"`
+	StrategyNameFA        string             `json:"strategyNameFa"`
+	Category              string             `json:"category"`
+	RequiresLiveTelemetry bool               `json:"requiresLiveTelemetry,omitempty"`
+	Status                ValidationStatus   `json:"status,omitempty"`
+	CandleCount           int                `json:"candleCount"`
+	FoldsCount            int                `json:"foldsCount"`
+	CostModel             backtest.CostModel `json:"costModel"`
+	InSample              WindowMetrics      `json:"inSample"`
+	OutOfSample           WindowMetrics      `json:"outOfSample"`
+	Folds                 []FoldResult       `json:"folds"`
+	MonteCarlo            MonteCarloSummary  `json:"monteCarlo"`
+	Gate                  ApprovalGateResult `json:"gate"`
+	Approved              bool               `json:"approved"`
+	RejectionReasonFA     string             `json:"rejectionReasonFa"`
+	ExplanationFA         string             `json:"explanationFa,omitempty"`
+	ExplainFA             ExplainFA          `json:"explainFa"`
+	CreatedAt             time.Time          `json:"createdAt"`
 }
 
 type ValidateRequest struct {
@@ -241,8 +255,8 @@ func (s *Service) ValidateAndSave(ctx context.Context, req ValidateRequest) (*Va
 	}
 
 	cfg := DefaultConfig(sym.AssetClass)
-	if req.Folds >= 3 {
-		cfg.Folds = req.Folds
+	if req.Folds != 0 {
+		cfg.Folds = boundFolds(req.Folds)
 	}
 	if req.SpreadBps > 0 {
 		cfg.Cost.SpreadBps = req.SpreadBps
@@ -373,12 +387,25 @@ func ValidateStrategy(
 }
 
 type simTarget struct {
-	id       string
-	name     string
-	nameFA   string
-	category string
-	plug     strategy.PluggableStrategy
-	legacy   strategy.Strategy
+	id                    string
+	name                  string
+	nameFA                string
+	category              string
+	requiresLiveTelemetry bool
+	plug                  strategy.PluggableStrategy
+	legacy                strategy.Strategy
+}
+
+// RequiresLiveTelemetry reports whether a strategy relies on real-time non-OHLCV telemetry
+// (Order Book, Funding Rate, Open Interest, On-Chain Velocity, or live Economic Calendar)
+// and therefore must be graded in Paper/Live trading rather than failing OHLCV-only history.
+func RequiresLiveTelemetry(strategyID string) bool {
+	switch strings.ToLower(strings.TrimSpace(strategyID)) {
+	case "funding_oi_sentiment", "onchain_activity_spike", "macro_news_filter":
+		return true
+	default:
+		return false
+	}
 }
 
 func resolveValidationTargets(strategyID string) ([]simTarget, error) {
@@ -388,31 +415,34 @@ func resolveValidationTargets(strategyID string) ([]simTarget, error) {
 		targets := make([]simTarget, 0, len(all))
 		for _, p := range all {
 			targets = append(targets, simTarget{
-				id:       p.ID(),
-				name:     p.Name(),
-				nameFA:   p.NameFA(),
-				category: string(p.Category()),
-				plug:     p,
+				id:                    p.ID(),
+				name:                  p.Name(),
+				nameFA:                p.NameFA(),
+				category:              string(p.Category()),
+				requiresLiveTelemetry: RequiresLiveTelemetry(p.ID()),
+				plug:                  p,
 			})
 		}
 		return targets, nil
 	}
 	if p, ok := strategy.LookupPluggableStrategy(id); ok {
 		return []simTarget{{
-			id:       p.ID(),
-			name:     p.Name(),
-			nameFA:   p.NameFA(),
-			category: string(p.Category()),
-			plug:     p,
+			id:                    p.ID(),
+			name:                  p.Name(),
+			nameFA:                p.NameFA(),
+			category:              string(p.Category()),
+			requiresLiveTelemetry: RequiresLiveTelemetry(p.ID()),
+			plug:                  p,
 		}}, nil
 	}
 	if l, ok := strategy.LookupStrategy(id); ok {
 		return []simTarget{{
-			id:       l.ID(),
-			name:     l.ID(),
-			nameFA:   l.ID(),
-			category: "legacy",
-			legacy:   l,
+			id:                    l.ID(),
+			name:                  l.ID(),
+			nameFA:                l.ID(),
+			category:              "legacy",
+			requiresLiveTelemetry: RequiresLiveTelemetry(l.ID()),
+			legacy:                l,
 		}}, nil
 	}
 	return nil, fmt.Errorf("%w: unknown strategyId %q", ErrInvalidInput, id)
@@ -433,11 +463,22 @@ type precomputedBar struct {
 	pa        priceaction.Analysis
 }
 
+func boundFolds(folds int) int {
+	if folds < MinValidationFolds {
+		return MinValidationFolds
+	}
+	if folds > MaxValidationFolds {
+		return MaxValidationFolds
+	}
+	return folds
+}
+
 func normalizeValidationConfig(cfg Config, asset models.AssetClass) Config {
 	def := DefaultConfig(asset)
-	if cfg.Folds < 3 {
+	if cfg.Folds <= 0 {
 		cfg.Folds = def.Folds
 	}
+	cfg.Folds = boundFolds(cfg.Folds)
 	if cfg.TrainRatio <= 0.4 || cfg.TrainRatio >= 0.9 {
 		cfg.TrainRatio = def.TrainRatio
 	}
@@ -541,6 +582,10 @@ func validateTargets(
 	if !enoughData {
 		results := make([]ValidationResult, 0, len(targets))
 		for _, target := range targets {
+			if target.requiresLiveTelemetry {
+				results = append(results, buildLivePaperRequiredResult(symbol, timeframe, target, len(ordered), cfg.Folds, cfg, now))
+				continue
+			}
 			rej := fmt.Sprintf("تعداد کندل‌های تاریخی (%d) برای اجرای %d فولد Walk-Forward (۷۰٪ آموزش / ۳۰٪ آزمون) کافی نیست.", len(ordered), cfg.Folds)
 			res := buildRejectedResult(symbol, timeframe, target, len(ordered), cfg, rej, now)
 			results = append(results, res)
@@ -596,6 +641,9 @@ func evaluateSingleTarget(
 	cfg Config,
 	now time.Time,
 ) ValidationResult {
+	if target.requiresLiveTelemetry {
+		return buildLivePaperRequiredResult(symbol, timeframe, target, len(ordered), len(folds), cfg, now)
+	}
 	var (
 		foldResults []FoldResult
 		allISTrades []models.Trade
@@ -664,26 +712,33 @@ func evaluateSingleTarget(
 
 	approved, rejReason := evaluateGate(gate, combinedOOS, mc)
 	explain := buildExplainFA(target, len(folds), combinedOOS, mc, approved, rejReason, cfg)
+	status := StatusRejected
+	if approved {
+		status = StatusApproved
+	}
 
 	return ValidationResult{
-		Symbol:            symbol,
-		Timeframe:         timeframe,
-		StrategyID:        target.id,
-		StrategyName:      target.name,
-		StrategyNameFA:    target.nameFA,
-		Category:          target.category,
-		CandleCount:       len(ordered),
-		FoldsCount:        len(folds),
-		CostModel:         cfg.Cost,
-		InSample:          combinedIS,
-		OutOfSample:       combinedOOS,
-		Folds:             foldResults,
-		MonteCarlo:        mc,
-		Gate:              gate,
-		Approved:          approved,
-		RejectionReasonFA: rejReason,
-		ExplainFA:         explain,
-		CreatedAt:         now,
+		Symbol:                symbol,
+		Timeframe:             timeframe,
+		StrategyID:            target.id,
+		StrategyName:          target.name,
+		StrategyNameFA:        target.nameFA,
+		Category:              target.category,
+		RequiresLiveTelemetry: target.requiresLiveTelemetry,
+		Status:                status,
+		CandleCount:           len(ordered),
+		FoldsCount:            len(folds),
+		CostModel:             cfg.Cost,
+		InSample:              combinedIS,
+		OutOfSample:           combinedOOS,
+		Folds:                 foldResults,
+		MonteCarlo:            mc,
+		Gate:                  gate,
+		Approved:              approved,
+		RejectionReasonFA:     rejReason,
+		ExplanationFA:         explain.Verdict,
+		ExplainFA:             explain,
+		CreatedAt:             now,
 	}
 }
 
@@ -839,6 +894,9 @@ func evalTargetAt(
 	cfg Config,
 ) (dir strategy.TradeDirection, sl, tp float64, ok bool) {
 	if target.plug != nil {
+		if !strategy.PluggableRegimeAllowed(target.plug, bc.regimeRes.Regime) {
+			return "", 0, 0, false
+		}
 		snap := data.DataSnapshot{
 			Symbol:       symbol,
 			Timeframe:    timeframe,
@@ -1103,22 +1161,80 @@ func buildRejectedResult(
 	mc := MonteCarloSummary{Iterations: cfg.MonteCarloIterations}
 	explain := buildExplainFA(target, cfg.Folds, WindowMetrics{}, mc, false, reasonFA, cfg)
 	return ValidationResult{
-		Symbol:            symbol,
-		Timeframe:         timeframe,
-		StrategyID:        target.id,
-		StrategyName:      target.name,
-		StrategyNameFA:    target.nameFA,
-		Category:          target.category,
-		CandleCount:       candleCount,
-		FoldsCount:        cfg.Folds,
-		CostModel:         cfg.Cost,
-		Folds:             []FoldResult{},
-		MonteCarlo:        mc,
-		Gate:              gate,
-		Approved:          false,
-		RejectionReasonFA: reasonFA,
-		ExplainFA:         explain,
-		CreatedAt:         now,
+		Symbol:                symbol,
+		Timeframe:             timeframe,
+		StrategyID:            target.id,
+		StrategyName:          target.name,
+		StrategyNameFA:        target.nameFA,
+		Category:              target.category,
+		RequiresLiveTelemetry: target.requiresLiveTelemetry,
+		Status:                StatusRejected,
+		CandleCount:           candleCount,
+		FoldsCount:            cfg.Folds,
+		CostModel:             cfg.Cost,
+		Folds:                 []FoldResult{},
+		MonteCarlo:            mc,
+		Gate:                  gate,
+		Approved:              false,
+		RejectionReasonFA:     reasonFA,
+		ExplanationFA:         explain.Verdict,
+		ExplainFA:             explain,
+		CreatedAt:             now,
+	}
+}
+
+func buildLivePaperRequiredResult(
+	symbol models.Symbol,
+	timeframe string,
+	target simTarget,
+	candleCount int,
+	foldsCount int,
+	cfg Config,
+	now time.Time,
+) ValidationResult {
+	title := target.nameFA
+	if title == "" {
+		title = target.id
+	}
+	explanation := fmt.Sprintf(
+		"نیاز به تله‌متری زنده و معامله آزمایشی (LIVE_PAPER_REQUIRED): استراتژی «%s» به داده‌های لحظه‌ای غیر-OHLCV (مانند دفتر سفارش، نرخ فاندینگ، قراردادهای باز، سرعت گردش آن‌چین یا تقویم اقتصادی زنده) وابسته است و با تاریخچه صرفاً کندلی به‌صورت مصنوعی با خطای oosSampleSize=0 رد نمی‌شود؛ ارزیابی این استراتژی از طریق ثبت عملکرد زنده/آزمایشی انجام می‌شود.",
+		title,
+	)
+	gate := ApprovalGateResult{
+		MinSharpe:          cfg.MinSharpeRatio,
+		MinProfitFactor:    cfg.MinProfitFactor,
+		MinSampleSize:      cfg.MinSampleSize,
+		MaxMonteCarloP95DD: cfg.MaxMonteCarloP95DDPct,
+	}
+	mc := MonteCarloSummary{Iterations: 0}
+	explain := ExplainFA{
+		Summary:      explanation,
+		Sharpe:       "نسبت شارپ (Sharpe): در تاریخچه صرفاً کندلی محاسبه نمی‌شود و نیازمند ثبت معاملات زنده/آزمایشی (Paper Trading) است.",
+		ProfitFactor: "ضریب سودآوری (Profit Factor): پس از جمع‌آوری داده‌های واقعی در محیط Paper Trading محاسبه و رصد می‌شود.",
+		Expectancy:   "امید ریاضی (Expectancy): پس از ثبت ۱۰ معامله واقعی/آزمایشی با تله‌متری کامل در جدول StrategyStats ارزیابی می‌شود.",
+		MonteCarlo:   "شبیه‌سازی مونت‌کارلو: به‌دلیل نیاز به تله‌متری لحظه‌ای غیرقابل بازتولید در OHLCV، آزمون تصادفی بر مبنای کندل تاریخچه اجرا نشد.",
+		Verdict:      explanation,
+	}
+	return ValidationResult{
+		Symbol:                symbol,
+		Timeframe:             timeframe,
+		StrategyID:            target.id,
+		StrategyName:          target.name,
+		StrategyNameFA:        target.nameFA,
+		Category:              target.category,
+		RequiresLiveTelemetry: true,
+		Status:                StatusLivePaperRequired,
+		CandleCount:           candleCount,
+		FoldsCount:            foldsCount,
+		CostModel:             cfg.Cost,
+		Folds:                 []FoldResult{},
+		MonteCarlo:            mc,
+		Gate:                  gate,
+		Approved:              false,
+		RejectionReasonFA:     "",
+		ExplanationFA:         explanation,
+		ExplainFA:             explain,
+		CreatedAt:             now,
 	}
 }
 

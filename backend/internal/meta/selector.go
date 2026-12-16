@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	MinRollingExpectancyR = 0.15
-	MinConsensusMargin    = 0.15
+	MinRollingExpectancyR   = 0.15
+	MinConsensusMargin      = 0.15
+	MinStatsSampleSize      = 10
+	ProvisionalWeightFactor = 0.5
 )
 
 type Store interface {
@@ -46,6 +48,7 @@ type StrategyDecision struct {
 	Category              strategy.StrategyCategory `json:"category"`
 	DescriptionFA         string                    `json:"descriptionFa"`
 	Status                StrategyTrustStatus       `json:"status"`
+	Provisional           bool                      `json:"provisional"`
 	Vote                  strategy.VoteSignal       `json:"vote"`
 	RawConfidence         float64                   `json:"rawConfidence"`
 	Weight                float64                   `json:"weight"`
@@ -122,9 +125,11 @@ func RegimeFA(r strategy.Regime) string {
 	}
 }
 
-// Evaluate assesses all 10 pluggable strategies against current Market Regime, latest
+// Evaluate assesses all pluggable strategies against current Market Regime, latest
 // dbo.ValidationRuns approval status, and rolling dbo.StrategyStats in the active regime.
-// Only strategies passing all three checks contribute weighted votes to ConsensusDecision.
+// Strategies approved in ValidationRuns that match the active Regime are provisionally trusted
+// with a 0.5x weight during cold start (fewer than 10 resolved trades); once >= 10 trades exist,
+// ExpectancyR >= 0.15 is strictly enforced.
 func (sel *Selector) Evaluate(
 	ctx context.Context,
 	snap *data.DataSnapshot,
@@ -205,11 +210,15 @@ func (sel *Selector) Evaluate(
 		if !hasVal {
 			failReasons = append(failReasons, "هنوز در آزمون آماری (ValidationRuns) ارزیابی نشده است")
 		} else if !valRun.Approved {
-			rej := strings.TrimSpace(valRun.RejectionReasonFA)
-			if rej == "" {
-				rej = "معیارهای آماری اعتبارسنجی را کسب نکرده است"
+			if isLivePaperRequiredRun(valRun) {
+				failReasons = append(failReasons, "نیازمند ارزیابی زنده/آزمایشی (LIVE_PAPER_REQUIRED): داده صرفاً کندلی برای تایید کافی نیست و عملکرد زنده هنوز تایید نشده است")
+			} else {
+				rej := strings.TrimSpace(valRun.RejectionReasonFA)
+				if rej == "" {
+					rej = "معیارهای آماری اعتبارسنجی را کسب نکرده است"
+				}
+				failReasons = append(failReasons, "در اعتبارسنجی آماری رد شده ("+rej+")")
 			}
-			failReasons = append(failReasons, "در اعتبارسنجی آماری رد شده ("+rej+")")
 		}
 		if !regimeMatched {
 			failReasons = append(failReasons, fmt.Sprintf("با رژیم فعلی «%s» هم‌خوانی ندارد", regNameFA))
@@ -217,8 +226,13 @@ func (sel *Selector) Evaluate(
 
 		var sampleSize int
 		var expR float64
-		if stat == nil {
-			failReasons = append(failReasons, fmt.Sprintf("آمار عملکرد غلتان (StrategyStats) در رژیم «%s» هنوز ثبت نشده است (نیاز به Expectancy >= %.2fR)", regNameFA, MinRollingExpectancyR))
+		provisional := false
+		if stat == nil || stat.SampleSize < MinStatsSampleSize {
+			if stat != nil {
+				sampleSize = stat.SampleSize
+				expR = stat.ExpectancyR
+			}
+			provisional = true
 		} else {
 			sampleSize = stat.SampleSize
 			expR = stat.ExpectancyR
@@ -253,6 +267,7 @@ func (sel *Selector) Evaluate(
 
 		if len(failReasons) > 0 {
 			sd.Status = StatusDisabled
+			sd.Provisional = false
 			sd.Weight = 0
 			sd.ReasonFA = "غیرفعال توسط متا-استراتژی: " + strings.Join(failReasons, "؛ ")
 			disabledIDs = append(disabledIDs, vote.StrategyID)
@@ -260,19 +275,34 @@ func (sel *Selector) Evaluate(
 			continue
 		}
 
-		// Trusted: combine Walk-Forward Sharpe, Profit Factor, rolling ExpectancyR, and vote confidence.
+		// Trusted: combine Walk-Forward Sharpe, Profit Factor, rolling ExpectancyR (or 0.5x cold-start provisional), and vote confidence.
 		sharpeFactor := clampFloat(valRun.OOSSharpe/1.5, 0.8, 2.0)
 		pfFactor := clampFloat(valRun.OOSProfitFactor/1.3, 0.8, 1.6)
-		expFactor := clampFloat(expR/MinRollingExpectancyR, 1.0, 2.5)
+		expFactor := 1.0
+		if !provisional {
+			expFactor = clampFloat(expR/MinRollingExpectancyR, 1.0, 2.5)
+		}
 		confScale := 0.5 + 0.5*(clampFloat(vote.Confidence, 0, 100)/100.0)
-		weight := round2(sharpeFactor * pfFactor * expFactor * confScale)
+		rawWeight := sharpeFactor * pfFactor * expFactor * confScale
+		if provisional {
+			rawWeight *= ProvisionalWeightFactor
+		}
+		weight := round2(rawWeight)
 
 		sd.Status = StatusTrusted
+		sd.Provisional = provisional
 		sd.Weight = weight
-		sd.ReasonFA = fmt.Sprintf(
-			"مورد اعتماد متا-استراتژی (وزن %.2f): تایید آماری (Sharpe=%.2f، PF=%.2f، MC DD=%.1f%%)، هم‌راستایی رژیم «%s» و امید ریاضی %.2fR (%d نمونه).",
-			weight, valRun.OOSSharpe, valRun.OOSProfitFactor, valRun.MonteCarloP95Drawdown, regNameFA, expR, sampleSize,
-		)
+		if provisional {
+			sd.ReasonFA = fmt.Sprintf(
+				"مورد اعتماد موقت متا-استراتژی (Provisional 0.5x، وزن %.2f): تایید آماری (Sharpe=%.2f، PF=%.2f، MC DD=%.1f%%) و هم‌راستایی رژیم «%s»؛ با %d معامله ثبت‌شده در فاز راه‌اندازی سرد (کمتر از %d نمونه لازم برای اعمال آستانه Expectancy).",
+				weight, valRun.OOSSharpe, valRun.OOSProfitFactor, valRun.MonteCarloP95Drawdown, regNameFA, sampleSize, MinStatsSampleSize,
+			)
+		} else {
+			sd.ReasonFA = fmt.Sprintf(
+				"مورد اعتماد متا-استراتژی (وزن %.2f): تایید آماری (Sharpe=%.2f، PF=%.2f، MC DD=%.1f%%)، هم‌راستایی رژیم «%s» و امید ریاضی %.2fR (%d نمونه).",
+				weight, valRun.OOSSharpe, valRun.OOSProfitFactor, valRun.MonteCarloP95Drawdown, regNameFA, expR, sampleSize,
+			)
+		}
 		trustedIDs = append(trustedIDs, vote.StrategyID)
 		decisions = append(decisions, sd)
 
@@ -315,8 +345,8 @@ func (sel *Selector) Evaluate(
 
 	if len(trustedIDs) == 0 {
 		consensus.ReasonFA = fmt.Sprintf(
-			"عدم معامله (NO_TRADE): هیچ‌یک از ۱۰ استراتژی هم‌زمان شروط تایید آماری، تطابق با رژیم «%s» و Expectancy >= %.2fR را احراز نکردند.",
-			regNameFA, MinRollingExpectancyR,
+			"عدم معامله (NO_TRADE): هیچ‌یک از %d استراتژی هم‌زمان شروط تایید آماری، تطابق با رژیم «%s» و عملکرد لازم (یا فاز موقت) را احراز نکردند.",
+			len(multi.Votes), regNameFA,
 		)
 		return consensus, nil
 	}
@@ -385,6 +415,10 @@ func clampFloat(v, lo, hi float64) float64 {
 
 func round1(v float64) float64 {
 	return math.Round(v*10) / 10
+}
+
+func isLivePaperRequiredRun(run db.ValidationRun) bool {
+	return strings.Contains(run.ResultJSON, "\"LIVE_PAPER_REQUIRED\"")
 }
 
 func round2(v float64) float64 {

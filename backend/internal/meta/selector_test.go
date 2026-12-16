@@ -182,3 +182,116 @@ func TestMetaSelector_StrictGatingAndWeightedConsensus(t *testing.T) {
 		t.Fatalf("expected NO_TRADE in HIGH_VOLATILITY when approved strategies mismatch regime, got %+v", highVolDec)
 	}
 }
+
+func TestMetaSelector_ColdStartProvisionalAndMinSampleEnforcement(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	candles := makeTrendBreakoutCandles(base)
+	sym := models.Symbol{ID: 1, QueryName: "solana", DisplayName: "سولانا", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	snap := &data.DataSnapshot{
+		Symbol:     sym,
+		Timeframe:  "1h",
+		CapturedAt: base.Add(75 * time.Hour),
+		Candles:    candles,
+	}
+	pa := priceaction.AnalyzeDefault(candles, "1h")
+	reg := strategy.RegimeResult{Regime: strategy.RegimeTrendingUp, ADX: 30, ATR: 2.0}
+
+	approvedRun := db.ValidationRun{
+		ID:                    1,
+		SymbolID:              1,
+		Timeframe:             "1h",
+		StrategyID:            "donchian_breakout",
+		OOSSharpe:             2.1,
+		OOSProfitFactor:       1.85,
+		MonteCarloP95Drawdown: 9.0,
+		Approved:              true,
+	}
+
+	// 1. Fresh DB (no StrategyStats rows): Approved + Regime match => TRUSTED with Provisional=true (0.5x weight).
+	freshStore := &stubMetaStore{
+		runs:  []db.ValidationRun{approvedRun},
+		stats: map[string]models.StrategyStat{},
+	}
+	freshDec, err := NewSelector(freshStore).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("fresh DB Evaluate failed: %v", err)
+	}
+	if freshDec.Decision != DecisionLong || freshDec.TrustedCount != 1 {
+		t.Fatalf("expected cold-start TRUSTED LONG decision instead of NO_TRADE, got %+v", freshDec)
+	}
+	var freshSD *StrategyDecision
+	for i := range freshDec.Strategies {
+		if freshDec.Strategies[i].StrategyID == "donchian_breakout" {
+			freshSD = &freshDec.Strategies[i]
+			break
+		}
+	}
+	if freshSD == nil || !freshSD.Provisional || freshSD.Status != StatusTrusted || freshSD.Weight <= 0 {
+		t.Fatalf("expected provisional trusted donchian_breakout on empty stats, got %+v", freshSD)
+	}
+
+	// 2. Partial history (< 10 trades): still Provisional=true and identical 0.5x weight.
+	partialStore := &stubMetaStore{
+		runs: []db.ValidationRun{approvedRun},
+		stats: map[string]models.StrategyStat{
+			"donchian_breakout:TRENDING_UP": {
+				SymbolID: 1, Timeframe: "1h", StrategyID: "donchian_breakout", Regime: "TRENDING_UP",
+				SampleSize: 7, ExpectancyR: 0.05, IsEnabled: false,
+			},
+		},
+	}
+	partialDec, err := NewSelector(partialStore).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("partial stats Evaluate failed: %v", err)
+	}
+	if partialDec.Decision != DecisionLong || partialDec.TrustedCount != 1 {
+		t.Fatalf("expected provisional TRUSTED LONG with <10 trades, got %+v", partialDec)
+	}
+
+	// Compare exact 0.5x provisional weight against proven SampleSize=10 at baseline ExpectancyR=0.15 (expFactor=1.0).
+	baselineProvenStore := &stubMetaStore{
+		runs: []db.ValidationRun{approvedRun},
+		stats: map[string]models.StrategyStat{
+			"donchian_breakout:TRENDING_UP": {
+				SymbolID: 1, Timeframe: "1h", StrategyID: "donchian_breakout", Regime: "TRENDING_UP",
+				SampleSize: 10, ExpectancyR: 0.15, IsEnabled: true,
+			},
+		},
+	}
+	provenDec, err := NewSelector(baselineProvenStore).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("proven Evaluate failed: %v", err)
+	}
+	var provenSD *StrategyDecision
+	for i := range provenDec.Strategies {
+		if provenDec.Strategies[i].StrategyID == "donchian_breakout" {
+			provenSD = &provenDec.Strategies[i]
+			break
+		}
+	}
+	if provenSD == nil || provenSD.Provisional || provenSD.Status != StatusTrusted {
+		t.Fatalf("expected non-provisional trusted donchian_breakout at SampleSize=10 ExpR=0.15, got %+v", provenSD)
+	}
+	if freshSD.Weight != round2(provenSD.Weight*0.5) {
+		t.Fatalf("expected provisional weight %.2f to equal 0.5x proven weight %.2f", freshSD.Weight, provenSD.Weight)
+	}
+
+	// 3. Once SampleSize >= 10 with ExpectancyR < 0.15, enforce ExpectancyR >= 0.15 -> DISABLED / NO_TRADE.
+	poorProvenStore := &stubMetaStore{
+		runs: []db.ValidationRun{approvedRun},
+		stats: map[string]models.StrategyStat{
+			"donchian_breakout:TRENDING_UP": {
+				SymbolID: 1, Timeframe: "1h", StrategyID: "donchian_breakout", Regime: "TRENDING_UP",
+				SampleSize: 10, ExpectancyR: 0.10, IsEnabled: true,
+			},
+		},
+	}
+	poorDec, err := NewSelector(poorProvenStore).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("poor proven Evaluate failed: %v", err)
+	}
+	if poorDec.Decision != DecisionNoTrade || poorDec.TrustedCount != 0 {
+		t.Fatalf("expected DISABLED / NO_TRADE when SampleSize >= 10 and ExpectancyR < 0.15, got %+v", poorDec)
+	}
+}
