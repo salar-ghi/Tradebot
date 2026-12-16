@@ -53,6 +53,19 @@ func DefaultConfig() Config {
 	}
 }
 
+// FilterOptions controls post-analysis pruning for clean UI visualization.
+type FilterOptions struct {
+	OnlyActive bool `json:"onlyActive"`
+	MaxZones   int  `json:"maxZones"`
+}
+
+func DefaultFilterOptions() FilterOptions {
+	return FilterOptions{
+		OnlyActive: true,
+		MaxZones:   3,
+	}
+}
+
 type Swing struct {
 	Type  SwingType `json:"type"`
 	Label string    `json:"label"`

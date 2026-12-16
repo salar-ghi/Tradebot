@@ -16,6 +16,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import {
+  botStreamURL,
   fetchBotPredictions,
   fetchBotStatus,
   fetchBotStrategyStats,
@@ -78,7 +79,16 @@ export function BotDashboard() {
     const timer = setInterval(() => {
       void loadAll();
     }, 10000);
-    return () => clearInterval(timer);
+
+    const es = new EventSource(botStreamURL());
+    es.addEventListener("prediction", () => {
+      void loadAll();
+    });
+
+    return () => {
+      clearInterval(timer);
+      es.close();
+    };
   }, [loadAll]);
 
   const handleToggleStartStop = async () => {

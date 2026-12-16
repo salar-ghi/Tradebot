@@ -348,6 +348,59 @@ func (s *Store) ReplaceCandles(ctx context.Context, symbolID int64, timeframe st
 	return tx.Commit()
 }
 
+func (s *Store) UpsertCandle(ctx context.Context, symbolID int64, timeframe string, candle models.Candle, source string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ot := candle.OpenTime.UTC()
+	if _, err := tx.ExecContext(ctx, `
+		MERGE dbo.Candles AS target
+		USING (SELECT @sid AS SymbolId, @tf AS Timeframe, @ot AS OpenTime) AS source
+		ON target.SymbolId = source.SymbolId AND target.Timeframe = source.Timeframe AND target.OpenTime = source.OpenTime
+		WHEN MATCHED THEN
+			UPDATE SET [Open] = @o, High = @h, Low = @l, [Close] = @c, Volume = @v
+		WHEN NOT MATCHED THEN
+			INSERT (SymbolId, Timeframe, OpenTime, [Open], High, Low, [Close], Volume)
+			VALUES (@sid, @tf, @ot, @o, @h, @l, @c, @v);`,
+		sql.Named("sid", symbolID),
+		sql.Named("tf", timeframe),
+		sql.Named("ot", ot),
+		sql.Named("o", candle.Open),
+		sql.Named("h", candle.High),
+		sql.Named("l", candle.Low),
+		sql.Named("c", candle.Close),
+		sql.Named("v", candle.Volume),
+	); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DECLARE @cnt INT, @first DATETIME2, @last DATETIME2;
+		SELECT @cnt = COUNT(1), @first = MIN(OpenTime), @last = MAX(OpenTime)
+		FROM dbo.Candles
+		WHERE SymbolId = @sid AND Timeframe = @tf;
+
+		MERGE dbo.DatasetMeta AS target
+		USING (SELECT @sid AS SymbolId, @tf AS Timeframe) AS source
+		ON target.SymbolId = source.SymbolId AND target.Timeframe = source.Timeframe
+		WHEN MATCHED THEN
+			UPDATE SET CandleCount = @cnt, FirstOpenTime = @first, LastOpenTime = @last, Source = @src, FetchedAt = SYSUTCDATETIME()
+		WHEN NOT MATCHED THEN
+			INSERT (SymbolId, Timeframe, CandleCount, FirstOpenTime, LastOpenTime, Source)
+			VALUES (@sid, @tf, @cnt, @first, @last, @src);`,
+		sql.Named("sid", symbolID),
+		sql.Named("tf", timeframe),
+		sql.Named("src", source),
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
 func (s *Store) ListCachedSymbols(ctx context.Context) ([]models.SymbolSummary, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT s.Id, s.QueryName, s.DisplayName, s.ExchangePair, s.AssetClass, s.CreatedAt, m.Timeframe

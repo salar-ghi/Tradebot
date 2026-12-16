@@ -22,7 +22,21 @@ func NewYahooClient() *YahooClient {
 
 func (c *YahooClient) FetchHistory(ctx context.Context, symbol, timeframe string) ([]models.Candle, error) {
 	interval, rangeParam, aggregate := yahooParams(timeframe)
-	u := "https://query1.finance.yahoo.com/v8/finance/chart/" + symbol +
+	candles, err := c.fetchRange(ctx, symbol, timeframe, interval, rangeParam, aggregate)
+	if err != nil {
+		return nil, err
+	}
+	return ApplyCandleCap(timeframe, candles), nil
+}
+
+// FetchLatest fetches only a compact trailing window from Yahoo Finance for live polling.
+func (c *YahooClient) FetchLatest(ctx context.Context, symbol, timeframe string) ([]models.Candle, error) {
+	interval, rangeParam, aggregate := yahooLiveParams(timeframe)
+	return c.fetchRange(ctx, symbol, timeframe, interval, rangeParam, aggregate)
+}
+
+func (c *YahooClient) fetchRange(ctx context.Context, symbol, timeframe, interval, rangeParam string, aggregate bool) ([]models.Candle, error) {
+	u := "https://query1.finance.yahoo.com/v8/finance/chart/" + url.PathEscape(symbol) +
 		"?interval=" + url.QueryEscape(interval) + "&range=" + url.QueryEscape(rangeParam) + "&includePrePost=false"
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -82,7 +96,30 @@ func (c *YahooClient) FetchHistory(ctx context.Context, symbol, timeframe string
 	if aggregate {
 		candles = aggregate4h(candles)
 	}
-	return ApplyCandleCap(timeframe, candles), nil
+	return candles, nil
+}
+
+func yahooLiveParams(timeframe string) (interval, rangeParam string, aggregate4h bool) {
+	switch timeframe {
+	case "1m":
+		return "1m", "1d", false
+	case "5m":
+		return "5m", "1d", false
+	case "15m":
+		return "15m", "5d", false
+	case "30m":
+		return "30m", "5d", false
+	case "1h":
+		return "1h", "5d", false
+	case "4h":
+		return "1h", "5d", true
+	case "1w":
+		return "1wk", "3mo", false
+	case "1mo":
+		return "1mo", "6mo", false
+	default:
+		return "1d", "5d", false
+	}
 }
 
 func yahooParams(timeframe string) (interval, rangeParam string, aggregate4h bool) {

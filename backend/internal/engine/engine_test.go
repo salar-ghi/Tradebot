@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"tradebot/internal/market"
 	"tradebot/internal/models"
 	"tradebot/internal/risk"
 	"tradebot/internal/strategy"
@@ -368,5 +369,82 @@ func TestEngine_KillSwitchStopsAndClosesAll(t *testing.T) {
 	}
 	if ks.ClosedPositions != 2 || ks.Status.OpenPositionsCount != 0 {
 		t.Fatalf("expected 2 closed positions and 0 remaining, got closed=%d open=%d", ks.ClosedPositions, ks.Status.OpenPositionsCount)
+	}
+}
+
+func TestEngine_ProcessLiveTickResolvesPredictionAndBroadcasts(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	sol := models.Symbol{ID: 1, QueryName: "solana", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	store.symbols["SOLUSDT"] = sol
+
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	sigBytes, _ := json.Marshal(reasonPayload{SignalTime: base})
+	pred, err := store.InsertPrediction(ctx, models.Prediction{
+		SymbolID:   1,
+		Timeframe:  "1h",
+		StrategyID: "trend_ob_fvg",
+		Regime:     string(strategy.RegimeTrendingUp),
+		Direction:  "LONG",
+		EntryPrice: 100,
+		StopLoss:   95,
+		TakeProfit: 112.5,
+		ExpectedRR: 2.5,
+		ReasonJSON: string(sigBytes),
+		Status:     "PENDING",
+	})
+	if err != nil {
+		t.Fatalf("InsertPrediction: %v", err)
+	}
+
+	broker := NewPaperBroker(store, 10000.0)
+	pid := pred.ID
+	if _, err := broker.PlaceOrder(ctx, OrderRequest{
+		PredictionID: &pid,
+		Symbol:       sol,
+		Side:         "LONG",
+		Quantity:     15,
+		EntryPrice:   100,
+		StopLoss:     95,
+		TakeProfit:   112.5,
+		OpenedAt:     base.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("PlaceOrder: %v", err)
+	}
+
+	eng := NewEngine(store, &memFeed{store: store}, broker, risk.NewManager(risk.DefaultConfig()))
+	eng.nowFn = func() time.Time { return base.Add(75 * time.Minute) }
+
+	subCh, unsub := eng.SubscribePredictions()
+	defer unsub()
+
+	// Live unclosed tick hits TakeProfit (113.0 >= 112.5).
+	err = eng.ProcessLiveTick(ctx, market.LiveCandleEvent{
+		Symbol:    "SOLUSDT",
+		Timeframe: "1h",
+		OpenTime:  base.Add(time.Hour),
+		Open:      100,
+		High:      113.0,
+		Low:       99.0,
+		Close:     112.8,
+		Volume:    250,
+		IsClosed:  false,
+	})
+	if err != nil {
+		t.Fatalf("ProcessLiveTick: %v", err)
+	}
+
+	select {
+	case ev := <-subCh:
+		if ev.Event != "RESOLVED" || ev.Prediction.Status != "WIN" {
+			t.Fatalf("broadcast = %+v, want RESOLVED WIN", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected PredictionUpdateEvent broadcast on live TP hit")
+	}
+
+	openPos, _ := broker.GetOpenPositions(ctx)
+	if len(openPos) != 0 {
+		t.Fatalf("expected 0 open positions after live TP hit, got %d", len(openPos))
 	}
 }

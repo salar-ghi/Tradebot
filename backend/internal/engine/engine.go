@@ -89,6 +89,16 @@ type KillSwitchResponse struct {
 	ClosedPositions int    `json:"closedPositions"`
 }
 
+type PredictionUpdateEvent struct {
+	Event      string            `json:"event"` // "CREATED" | "RESOLVED"
+	Prediction models.Prediction `json:"prediction"`
+}
+
+type excursionState struct {
+	mfe float64
+	mae float64
+}
+
 type reasonPayload struct {
 	Reasons    []string  `json:"reasons"`
 	SignalTime time.Time `json:"signalTime"`
@@ -96,26 +106,34 @@ type reasonPayload struct {
 }
 
 type Engine struct {
-	store   EngineStore
-	feed    HistoryFetcher
-	broker  *PaperBroker
-	riskMgr *risk.Manager
-	nowFn   func() time.Time
+	store     EngineStore
+	feed      HistoryFetcher
+	broker    *PaperBroker
+	riskMgr   *risk.Manager
+	streamHub *market.StreamHub
+	nowFn     func() time.Time
 
-	mu                sync.Mutex
-	tickMu            sync.Mutex
-	running           bool
-	killSwitchActive  bool
-	cancel            context.CancelFunc
-	doneCh            chan struct{}
-	watchedSymbols    []string
-	watchedTimeframes []string
-	pollInterval      time.Duration
-	activeRegimes     map[string]string
-	lastEvaluatedBar  map[string]time.Time
-	lastTickAt        *time.Time
-	lastError         string
-	decisions         []DecisionLog
+	mu                 sync.Mutex
+	tickMu             sync.Mutex
+	running            bool
+	killSwitchActive   bool
+	cancel             context.CancelFunc
+	doneCh             chan struct{}
+	watchedSymbols     []string
+	watchedTimeframes  []string
+	pollInterval       time.Duration
+	activeRegimes      map[string]string
+	lastEvaluatedBar   map[string]time.Time
+	lastTickAt         *time.Time
+	lastError          string
+	decisions          []DecisionLog
+	pendingDirty       bool
+	pendingCache       []models.Prediction
+	pendingExcursions  map[int64]excursionState
+	predSubscribers    map[uint64]chan PredictionUpdateEvent
+	nextPredSubID      uint64
+	streamUnsubs       []func()
+	removeTickListener func()
 }
 
 func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, riskMgr *risk.Manager) *Engine {
@@ -137,7 +155,73 @@ func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, risk
 		activeRegimes:     make(map[string]string),
 		lastEvaluatedBar:  make(map[string]time.Time),
 		decisions:         make([]DecisionLog, 0, MaxDecisionLogs),
+		pendingDirty:      true,
+		pendingExcursions: make(map[int64]excursionState),
+		predSubscribers:   make(map[uint64]chan PredictionUpdateEvent),
 	}
+}
+
+// AttachStreamHub wires a live StreamHub so every live market tick immediately feeds
+// the Outcome Evaluator and keeps watched streams alive while the bot is running.
+func (e *Engine) AttachStreamHub(hub *market.StreamHub) {
+	e.mu.Lock()
+	if e.removeTickListener != nil {
+		e.removeTickListener()
+		e.removeTickListener = nil
+	}
+	e.streamHub = hub
+	e.mu.Unlock()
+
+	if hub != nil {
+		rem := hub.AddTickListener(func(ev market.LiveCandleEvent) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := e.ProcessLiveTick(ctx, ev); err != nil {
+				log.Printf("engine live tick error (%s %s): %v", ev.Symbol, ev.Timeframe, err)
+			}
+		})
+		e.mu.Lock()
+		e.removeTickListener = rem
+		e.mu.Unlock()
+	}
+}
+
+// SubscribePredictions subscribes to real-time prediction creation and resolution events.
+func (e *Engine) SubscribePredictions() (<-chan PredictionUpdateEvent, func()) {
+	ch := make(chan PredictionUpdateEvent, 32)
+	e.mu.Lock()
+	e.nextPredSubID++
+	id := e.nextPredSubID
+	e.predSubscribers[id] = ch
+	e.mu.Unlock()
+
+	return ch, func() {
+		e.mu.Lock()
+		if sub, ok := e.predSubscribers[id]; ok {
+			delete(e.predSubscribers, id)
+			close(sub)
+		}
+		e.mu.Unlock()
+	}
+}
+
+func (e *Engine) broadcastPrediction(ev PredictionUpdateEvent) {
+	e.mu.Lock()
+	for _, ch := range e.predSubscribers {
+		select {
+		case ch <- ev:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- ev:
+			default:
+			}
+		}
+	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) Start(opts StartOptions) (Status, error) {
@@ -181,16 +265,59 @@ func (e *Engine) Start(opts StartOptions) (Status, error) {
 	e.killSwitchActive = false
 	e.lastError = ""
 	interval := e.pollInterval
+	symbols := append([]string(nil), e.watchedSymbols...)
+	timeframes := append([]string(nil), e.watchedTimeframes...)
+	hub := e.streamHub
 	e.mu.Unlock()
+
+	if hub != nil {
+		e.startWatchStreams(hub, symbols, timeframes)
+	}
 
 	go e.workerLoop(ctx, doneCh, interval)
 	return e.Status(context.Background())
+}
+
+func (e *Engine) startWatchStreams(hub *market.StreamHub, symbols, timeframes []string) {
+	var unsubs []func()
+	for _, symQuery := range symbols {
+		res, ok := market.Resolve(symQuery)
+		if !ok {
+			continue
+		}
+		for _, tf := range timeframes {
+			ch, unsub, err := hub.Subscribe(res, tf)
+			if err != nil {
+				continue
+			}
+			// Drain per-subscription channel so buffer doesn't fill; ticks flow via AddTickListener.
+			go func(c <-chan market.LiveCandleEvent) {
+				for range c {
+				}
+			}(ch)
+			unsubs = append(unsubs, unsub)
+		}
+	}
+	e.mu.Lock()
+	e.streamUnsubs = append(e.streamUnsubs, unsubs...)
+	e.mu.Unlock()
+}
+
+func (e *Engine) stopWatchStreams() {
+	e.mu.Lock()
+	unsubs := e.streamUnsubs
+	e.streamUnsubs = nil
+	e.mu.Unlock()
+	for _, u := range unsubs {
+		u()
+	}
 }
 
 func (e *Engine) Stop() (Status, error) {
 	e.mu.Lock()
 	if !e.running {
 		e.mu.Unlock()
+		e.stopWatchStreams()
 		return e.Status(context.Background())
 	}
 	cancel := e.cancel
@@ -198,6 +325,7 @@ func (e *Engine) Stop() (Status, error) {
 	e.running = false
 	e.mu.Unlock()
 
+	e.stopWatchStreams()
 	if cancel != nil {
 		cancel()
 	}
@@ -216,6 +344,7 @@ func (e *Engine) KillSwitch(ctx context.Context) (KillSwitchResponse, error) {
 	e.running = false
 	e.mu.Unlock()
 
+	e.stopWatchStreams()
 	if wasRunning && cancel != nil {
 		cancel()
 	}
@@ -247,6 +376,10 @@ func (e *Engine) KillSwitch(ctx context.Context) (KillSwitchResponse, error) {
 			_ = e.store.ResolvePrediction(ctx, *pos.PredictionID, "EXPIRED", trade.PnLR, 0, 0, now)
 		}
 	}
+
+	e.mu.Lock()
+	e.pendingDirty = true
+	e.mu.Unlock()
 
 	e.logDecision(DecisionLog{
 		Time:      now,
@@ -574,6 +707,12 @@ func (e *Engine) evaluateDataset(
 			return err
 		}
 
+		pred.ExchangePair = sym.ExchangePair
+		e.mu.Lock()
+		e.pendingDirty = true
+		e.mu.Unlock()
+		e.broadcastPrediction(PredictionUpdateEvent{Event: "CREATED", Prediction: pred})
+
 		if blockedBy == "" {
 			pid := pred.ID
 			_, err := e.broker.PlaceOrder(ctx, OrderRequest{
@@ -736,6 +875,20 @@ func (e *Engine) gradePendingPredictions(ctx context.Context, now time.Time) err
 			return err
 		}
 
+		p.Status = status
+		p.ActualR = &actualR
+		p.MFE = &mfe
+		p.MAE = &mae
+		tRes := resolvedAt
+		p.ResolvedAt = &tRes
+
+		e.mu.Lock()
+		e.pendingDirty = true
+		delete(e.pendingExcursions, p.ID)
+		e.mu.Unlock()
+
+		e.broadcastPrediction(PredictionUpdateEvent{Event: "RESOLVED", Prediction: p})
+
 		e.logDecision(DecisionLog{
 			Time:       now,
 			Symbol:     p.ExchangePair,
@@ -755,6 +908,200 @@ func (e *Engine) gradePendingPredictions(ctx context.Context, now time.Time) err
 
 	for sk := range dirtyStats {
 		if err := e.recalculateStrategyStat(ctx, sk.symbolID, sk.timeframe, sk.strategyID, sk.regime); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ProcessLiveTick updates mark prices and immediately evaluates open PENDING / active PAPER
+// predictions against real-time ticks (checking SL/TP hits without waiting for candle close).
+func (e *Engine) ProcessLiveTick(ctx context.Context, ev market.LiveCandleEvent) error {
+	if ev.Close <= 0 {
+		return nil
+	}
+	e.broker.SetMarkPrice(ev.Symbol, ev.Close)
+
+	e.mu.Lock()
+	if e.killSwitchActive {
+		e.mu.Unlock()
+		return nil
+	}
+	dirty := e.pendingDirty
+	hasMatch := false
+	if !dirty {
+		for _, p := range e.pendingCache {
+			if strings.EqualFold(p.ExchangePair, ev.Symbol) {
+				hasMatch = true
+				break
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	if !dirty && !hasMatch {
+		return nil
+	}
+
+	e.tickMu.Lock()
+	defer e.tickMu.Unlock()
+
+	e.mu.Lock()
+	dirty = e.pendingDirty
+	e.mu.Unlock()
+
+	if dirty {
+		pending, err := e.store.ListPendingPredictions(ctx)
+		if err != nil {
+			return err
+		}
+		e.mu.Lock()
+		e.pendingCache = pending
+		e.pendingDirty = false
+		e.mu.Unlock()
+	}
+
+	e.mu.Lock()
+	candidates := make([]models.Prediction, 0)
+	for _, p := range e.pendingCache {
+		if strings.EqualFold(p.ExchangePair, ev.Symbol) {
+			candidates = append(candidates, p)
+		}
+	}
+	e.mu.Unlock()
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	openPositions, err := e.broker.GetOpenPositions(ctx)
+	if err != nil {
+		return err
+	}
+	posByPred := make(map[int64]Position)
+	for _, pos := range openPositions {
+		if pos.PredictionID != nil {
+			posByPred[*pos.PredictionID] = pos
+		}
+	}
+
+	tickTime := e.nowFn()
+	if ev.OpenTime.After(tickTime) {
+		tickTime = ev.OpenTime.UTC()
+	}
+
+	for _, p := range candidates {
+		sigTime := parseSignalTime(p)
+		var allowTick bool
+		if ev.Timeframe == p.Timeframe {
+			allowTick = ev.OpenTime.After(sigTime)
+		} else {
+			allowTick = !ev.OpenTime.Before(sigTime.Add(timeframeDuration(p.Timeframe)))
+		}
+		if !allowTick {
+			continue
+		}
+
+		riskDist := math.Abs(p.EntryPrice - p.StopLoss)
+		if riskDist <= 0 {
+			continue
+		}
+
+		e.mu.Lock()
+		exc := e.pendingExcursions[p.ID]
+		e.mu.Unlock()
+
+		high := math.Max(ev.High, ev.Close)
+		low := math.Min(ev.Low, ev.Close)
+		if high <= 0 {
+			high = ev.Close
+		}
+		if low <= 0 {
+			low = ev.Close
+		}
+
+		var (
+			resolved  bool
+			status    string
+			exitPrice float64
+		)
+
+		if p.Direction == "LONG" {
+			if fav := (high - p.EntryPrice) / riskDist; fav > exc.mfe {
+				exc.mfe = fav
+			}
+			if adv := (p.EntryPrice - low) / riskDist; adv > exc.mae {
+				exc.mae = adv
+			}
+			if low <= p.StopLoss {
+				resolved, status, exitPrice = true, "LOSS", p.StopLoss
+			} else if high >= p.TakeProfit {
+				resolved, status, exitPrice = true, "WIN", p.TakeProfit
+			}
+		} else {
+			if fav := (p.EntryPrice - low) / riskDist; fav > exc.mfe {
+				exc.mfe = fav
+			}
+			if adv := (high - p.EntryPrice) / riskDist; adv > exc.mae {
+				exc.mae = adv
+			}
+			if high >= p.StopLoss {
+				resolved, status, exitPrice = true, "LOSS", p.StopLoss
+			} else if low <= p.TakeProfit {
+				resolved, status, exitPrice = true, "WIN", p.TakeProfit
+			}
+		}
+
+		e.mu.Lock()
+		e.pendingExcursions[p.ID] = exc
+		e.mu.Unlock()
+
+		if !resolved {
+			continue
+		}
+
+		actualR := (exitPrice - p.EntryPrice) / riskDist
+		if p.Direction == "SHORT" {
+			actualR = (p.EntryPrice - exitPrice) / riskDist
+		}
+
+		if pos, hasPos := posByPred[p.ID]; hasPos {
+			trade, closeErr := e.broker.ClosePosition(ctx, pos.TradeID, exitPrice, tickTime, status)
+			if closeErr != nil {
+				return closeErr
+			}
+			actualR = trade.PnLR
+		}
+
+		if err := e.store.ResolvePrediction(ctx, p.ID, status, actualR, exc.mfe, exc.mae, tickTime); err != nil {
+			return err
+		}
+
+		p.Status = status
+		p.ActualR = &actualR
+		p.MFE = &exc.mfe
+		p.MAE = &exc.mae
+		tRes := tickTime
+		p.ResolvedAt = &tRes
+
+		e.mu.Lock()
+		e.pendingDirty = true
+		delete(e.pendingExcursions, p.ID)
+		e.mu.Unlock()
+
+		e.logDecision(DecisionLog{
+			Time:       tickTime,
+			Symbol:     p.ExchangePair,
+			Timeframe:  p.Timeframe,
+			StrategyID: p.StrategyID,
+			Action:     "RESOLVED",
+			Reason:     fmt.Sprintf("live %s %s actualR=%.2f mfe=%.2f mae=%.2f", p.Direction, status, actualR, exc.mfe, exc.mae),
+		})
+
+		e.broadcastPrediction(PredictionUpdateEvent{Event: "RESOLVED", Prediction: p})
+
+		if err := e.recalculateStrategyStat(ctx, p.SymbolID, p.Timeframe, p.StrategyID, p.Regime); err != nil {
 			return err
 		}
 	}

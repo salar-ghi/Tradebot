@@ -7,10 +7,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"tradebot/internal/engine"
+	"tradebot/internal/market"
 	"tradebot/internal/models"
 	"tradebot/internal/risk"
 	"tradebot/internal/service"
@@ -272,6 +275,57 @@ func TestPriceActionEndpoint(t *testing.T) {
 		if cnt, ok := body["candleCount"].(float64); !ok || int(cnt) != 10 {
 			t.Fatalf("candleCount = %v, want 10", body["candleCount"])
 		}
+		if oa, ok := body["onlyActive"].(bool); !ok || !oa {
+			t.Fatalf("expected default onlyActive=true, got %v", body["onlyActive"])
+		}
+		if mz, ok := body["maxZones"].(float64); !ok || int(mz) != 3 {
+			t.Fatalf("expected default maxZones=3, got %v", body["maxZones"])
+		}
+	})
+
+	t.Run("custom onlyActive and maxZones query params", func(t *testing.T) {
+		base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+		candles := make([]models.Candle, 12)
+		for i := range candles {
+			candles[i] = models.Candle{
+				Timeframe: "1h",
+				OpenTime:  base.Add(time.Duration(i) * time.Hour),
+				Open:      100 + float64(i),
+				High:      102 + float64(i),
+				Low:       99 + float64(i),
+				Close:     101 + float64(i),
+				Volume:    1000,
+			}
+		}
+		svc := service.NewHistoryServiceWithDeps(&stubStore{
+			sym:     &models.Symbol{ID: 1, ExchangePair: "SOLUSDT", DisplayName: "سولانا"},
+			candles: candles,
+		}, &stubBinance{}, &stubYahoo{})
+		api := NewAPI(svc)
+
+		badReq := httptest.NewRequest(http.MethodGet, "/api/price-action?symbol=SOLUSDT&timeframe=1h&maxZones=0", nil)
+		badRec := httptest.NewRecorder()
+		api.PriceAction(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", badRec.Code)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/price-action?symbol=SOLUSDT&timeframe=1h&onlyActive=false&maxZones=2", nil)
+		rec := httptest.NewRecorder()
+		api.PriceAction(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if oa, ok := body["onlyActive"].(bool); !ok || oa {
+			t.Fatalf("expected onlyActive=false, got %v", body["onlyActive"])
+		}
+		if mz, ok := body["maxZones"].(float64); !ok || int(mz) != 2 {
+			t.Fatalf("expected maxZones=2, got %v", body["maxZones"])
+		}
 	})
 }
 
@@ -383,5 +437,118 @@ func TestBotControlEndpoints(t *testing.T) {
 	api.BotStrategyStats(statRec, httptest.NewRequest(http.MethodGet, "/api/bot/strategy-stats", nil))
 	if statRec.Code != http.StatusOK {
 		t.Fatalf("GET /api/bot/strategy-stats = %d, want 200", statRec.Code)
+	}
+}
+
+type stubYahooLive struct{}
+
+func (stubYahooLive) FetchLatest(_ context.Context, _ string, tf string) ([]models.Candle, error) {
+	return []models.Candle{
+		{
+			Timeframe: tf,
+			OpenTime:  time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC),
+			Open:      2650,
+			High:      2655,
+			Low:       2648,
+			Close:     2653.5,
+			Volume:    42,
+		},
+	}, nil
+}
+
+type syncSSERecorder struct {
+	mu     sync.Mutex
+	header http.Header
+	code   int
+	buf    bytes.Buffer
+	notify chan struct{}
+}
+
+func newSyncSSERecorder() *syncSSERecorder {
+	return &syncSSERecorder{
+		header: make(http.Header),
+		notify: make(chan struct{}, 8),
+	}
+}
+
+func (r *syncSSERecorder) Header() http.Header { return r.header }
+func (r *syncSSERecorder) WriteHeader(code int) {
+	r.mu.Lock()
+	r.code = code
+	r.mu.Unlock()
+}
+func (r *syncSSERecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	n, err := r.buf.Write(p)
+	r.mu.Unlock()
+	select {
+	case r.notify <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+func (r *syncSSERecorder) Flush() {}
+func (r *syncSSERecorder) bodyString() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.buf.String()
+}
+
+func TestStreamSSEEndpoint(t *testing.T) {
+	store := &stubStore{}
+	svc := service.NewHistoryServiceWithDeps(store, &stubBinance{}, &stubYahoo{})
+	hub := market.NewStreamHub(stubYahooLive{}, nil, market.StreamConfig{
+		YahooPollInterval: time.Second,
+	})
+	defer hub.Close()
+
+	api := NewAPI(svc)
+	api.SetStreamHub(hub)
+
+	badRec := httptest.NewRecorder()
+	api.Stream(badRec, httptest.NewRequest(http.MethodGet, "/api/stream", nil))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("missing symbol status = %d, want 400", badRec.Code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/stream?symbol=GC=F&timeframe=1h", nil).WithContext(ctx)
+	rec := newSyncSSERecorder()
+
+	done := make(chan struct{})
+	go func() {
+		api.Stream(rec, req)
+		close(done)
+	}()
+
+	var dataLine string
+	deadline := time.After(2 * time.Second)
+	for dataLine == "" {
+		select {
+		case <-rec.notify:
+			for _, line := range strings.Split(rec.bodyString(), "\n") {
+				if strings.HasPrefix(line, "data: ") {
+					dataLine = strings.TrimPrefix(line, "data: ")
+					break
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for SSE data event; body=%q", rec.bodyString())
+		}
+	}
+	cancel()
+	<-done
+
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+	}
+
+	var ev market.LiveCandleEvent
+	if err := json.Unmarshal([]byte(dataLine), &ev); err != nil {
+		t.Fatalf("invalid LiveCandleEvent JSON %q: %v", dataLine, err)
+	}
+	if ev.Close != 2653.5 || ev.OpenTime.IsZero() {
+		t.Fatalf("unexpected SSE event payload: %+v", ev)
 	}
 }

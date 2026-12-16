@@ -10,12 +10,15 @@ import (
 	"strings"
 
 	"tradebot/internal/engine"
+	"tradebot/internal/market"
+	"tradebot/internal/priceaction"
 	"tradebot/internal/service"
 )
 
 type API struct {
 	history *service.HistoryService
 	bot     *engine.Engine
+	stream  *market.StreamHub
 }
 
 func NewAPI(history *service.HistoryService) *API {
@@ -105,7 +108,28 @@ func (a *API) PriceAction(w http.ResponseWriter, r *http.Request) {
 		lookback = parsed
 	}
 
-	resp, err := a.history.PriceAction(r.Context(), symbol, tf, lookback)
+	opts := priceaction.DefaultFilterOptions()
+	if rawActive := strings.TrimSpace(r.URL.Query().Get("onlyActive")); rawActive != "" {
+		parsed, err := strconv.ParseBool(rawActive)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "onlyActive must be a boolean")
+			return
+		}
+		opts.OnlyActive = parsed
+	}
+	if rawMax := strings.TrimSpace(r.URL.Query().Get("maxZones")); rawMax != "" {
+		parsed, err := strconv.Atoi(rawMax)
+		if err != nil || parsed <= 0 {
+			writeErr(w, http.StatusBadRequest, "maxZones must be a positive integer")
+			return
+		}
+		if parsed > 50 {
+			parsed = 50
+		}
+		opts.MaxZones = parsed
+	}
+
+	resp, err := a.history.PriceAction(r.Context(), symbol, tf, lookback, opts)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrInvalidInput):

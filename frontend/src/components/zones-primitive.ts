@@ -16,8 +16,9 @@ export type ZoneRenderItem = {
   bottom: number;
   fillColor: string;
   borderColor: string;
-  textColor: string;
-  label: string;
+  textColor?: string;
+  label?: string;
+  showLabel?: boolean;
 };
 
 class ZonesPaneRenderer implements IPrimitivePaneRenderer {
@@ -79,7 +80,7 @@ class ZonesPaneRenderer implements IPrimitivePaneRenderer {
           Math.max(1, heightPx - 1)
         );
 
-        if (heightPx >= 11 && x2 - x1 >= 36) {
+        if (z.showLabel && z.label && z.textColor && heightPx >= 11 && x2 - x1 >= 36) {
           context.fillStyle = z.textColor;
           context.fillText(z.label, x1 + 6, topPx + heightPx / 2);
         }

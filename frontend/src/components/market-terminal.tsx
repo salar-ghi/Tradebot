@@ -1,12 +1,27 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, Database, Download, Loader2, RefreshCw, Search } from "lucide-react";
+import {
+  Activity,
+  Database,
+  Download,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RefreshCw,
+  Search,
+} from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { CandleChart } from "@/components/candle-chart";
+import {
+  CandleChart,
+  DEFAULT_PA_LAYERS,
+  type PriceActionLayers,
+} from "@/components/candle-chart";
 import {
   fetchCachedSymbols,
   fetchHistory,
@@ -14,6 +29,7 @@ import {
   fetchTimeframes,
   searchSymbols,
   type HistoryResponse,
+  type LiveCandleEvent,
   type PriceActionResponse,
   type SearchResult,
   type SymbolSummary,
@@ -21,8 +37,20 @@ import {
 
 const FALLBACK_TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1mo"];
 
+const PA_LAYER_ITEMS: Array<{ key: keyof PriceActionLayers; label: string; dotClass: string }> = [
+  { key: "structure", label: "ساختار (BOS/CHoCH)", dotClass: "bg-emerald-400" },
+  { key: "zones", label: "نواحی FVG / OB", dotClass: "bg-sky-400" },
+  { key: "sr", label: "حمایت و مقاومت", dotClass: "bg-rose-400" },
+  { key: "liquidity", label: "نقدینگی (EQH/EQL)", dotClass: "bg-amber-400" },
+];
+
 function formatPrice(value: number): string {
   return value.toLocaleString("en-US", { maximumFractionDigits: 8 });
+}
+
+function getDefaultChartHeight(): number {
+  if (typeof window === "undefined") return 640;
+  return Math.max(620, Math.min(920, Math.round(window.innerHeight * 0.72)));
 }
 
 function localizeError(err: unknown): string {
@@ -74,15 +102,52 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   const [history, setHistory] = useState<HistoryResponse | null>(null);
   const [priceAction, setPriceAction] = useState<PriceActionResponse | null>(null);
   const [showPriceAction, setShowPriceAction] = useState(false);
+  const [paLayers, setPaLayers] = useState<PriceActionLayers>(DEFAULT_PA_LAYERS);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [chartHeight, setChartHeight] = useState<number>(640);
   const [suggestions, setSuggestions] = useState<SearchResult[]>([]);
   const [cached, setCached] = useState<SymbolSummary[]>([]);
+  const [livePrice, setLivePrice] = useState<number | null>(null);
+  const [liveConnected, setLiveConnected] = useState(false);
+  const [priceFlash, setPriceFlash] = useState<"up" | "down" | null>(null);
 
   // Suppresses /api/search when query is updated programmatically after loading/selecting a symbol.
   const skipSearchRef = useRef(true);
   const searchSeqRef = useRef(0);
   const paSeqRef = useRef(0);
+  const hasCustomHeightRef = useRef(false);
   const showPriceActionRef = useRef(false);
   showPriceActionRef.current = showPriceAction;
+  const livePriceRef = useRef<number | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const syncDefaultHeight = () => {
+      if (!hasCustomHeightRef.current) {
+        setChartHeight(getDefaultChartHeight());
+      }
+    };
+    syncDefaultHeight();
+    window.addEventListener("resize", syncDefaultHeight);
+    return () => window.removeEventListener("resize", syncDefaultHeight);
+  }, []);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [isFullscreen]);
 
   const loadMeta = useCallback(async () => {
     try {
@@ -127,7 +192,7 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
     const seq = ++paSeqRef.current;
     setPaLoading(true);
     try {
-      const pa = await fetchPriceAction(symbol, tf);
+      const pa = await fetchPriceAction(symbol, tf, 500, true, 3);
       if (paSeqRef.current === seq) {
         setPriceAction(pa);
         setShowPriceAction(true);
@@ -156,6 +221,10 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
         searchSeqRef.current += 1;
         setSuggestions([]);
         setHistory(data);
+        const initialClose = data.candles?.length ? data.candles[data.candles.length - 1].close : null;
+        livePriceRef.current = initialClose;
+        setLivePrice(initialClose);
+        setPriceFlash(null);
         setQuery(data.symbol.displayName);
         setTimeframe(data.timeframe);
         if (showPriceActionRef.current) {
@@ -191,6 +260,20 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
     await runPriceAction(history.symbol.exchangePair, history.timeframe);
   }, [history, priceAction, runPriceAction, showPriceAction]);
 
+  const toggleLayer = useCallback((key: keyof PriceActionLayers) => {
+    setPaLayers((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const handleHeightChange = useCallback((nextHeight: number) => {
+    hasCustomHeightRef.current = true;
+    setChartHeight(nextHeight);
+  }, []);
+
+  const handleResetHeight = useCallback(() => {
+    hasCustomHeightRef.current = false;
+    setChartHeight(getDefaultChartHeight());
+  }, []);
+
   const onSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!query.trim()) {
@@ -201,23 +284,38 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
   };
 
   const lastPrice = useMemo(() => {
+    if (livePrice !== null) return livePrice;
     if (!history?.candles?.length) return null;
     return history.candles[history.candles.length - 1]?.close ?? null;
-  }, [history]);
+  }, [history, livePrice]);
+
+  const handleLiveTick = useCallback(
+    (tick: LiveCandleEvent) => {
+      const prev = livePriceRef.current;
+      livePriceRef.current = tick.close;
+      setLivePrice(tick.close);
+      if (prev !== null && tick.close !== prev) {
+        setPriceFlash(tick.close > prev ? "up" : "down");
+        if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = setTimeout(() => setPriceFlash(null), 550);
+      }
+      if (tick.isClosed && showPriceActionRef.current && history) {
+        void runPriceAction(history.symbol.exchangePair, history.timeframe);
+      }
+    },
+    [history, runPriceAction]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current) {
+        clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
 
   const paSummary = useMemo(() => {
     if (!priceAction || !showPriceAction) return null;
-    const refPrice = lastPrice ?? 0;
-    const supports = (priceAction.srZones ?? [])
-      .filter((z) => z.kind === "support" || z.price <= refPrice)
-      .sort((a, b) => b.price - a.price);
-    const resistances = (priceAction.srZones ?? [])
-      .filter((z) => z.kind === "resistance" || z.price > refPrice)
-      .sort((a, b) => a.price - b.price);
-
-    const openFvgs = (priceAction.fvgs ?? []).filter((f) => !f.mitigated).length;
-    const openObs = (priceAction.orderBlocks ?? []).filter((o) => !o.mitigated).length;
-
     const biasText =
       priceAction.bias === "bullish"
         ? "صعودی"
@@ -228,14 +326,8 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
     return {
       bias: priceAction.bias,
       biasText,
-      nearestSupport: supports[0]?.price ?? null,
-      nearestResistance: resistances[0]?.price ?? null,
-      openFvgs,
-      openObs,
-      pdh: priceAction.sessionLevels?.pdh ?? null,
-      pdl: priceAction.sessionLevels?.pdl ?? null,
     };
-  }, [lastPrice, priceAction, showPriceAction]);
+  }, [priceAction, showPriceAction]);
 
   return (
     <div
@@ -354,6 +446,22 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
               {paLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Activity className="h-4 w-4" />}
               پرایس اکشن
             </Button>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setSidebarOpen((v) => !v)}
+              title={sidebarOpen ? "بستن ستون نمادهای کش‌شده" : "نمایش ستون نمادهای کش‌شده"}
+              className="gap-1.5"
+            >
+              {sidebarOpen ? (
+                <PanelLeftClose className="h-4 w-4" />
+              ) : (
+                <PanelLeftOpen className="h-4 w-4" />
+              )}
+              <span className="hidden sm:inline">
+                {sidebarOpen ? "مخفی‌کردن کش" : "نمایش کش"}
+              </span>
+            </Button>
           </div>
         </form>
 
@@ -364,46 +472,139 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
         )}
       </section>
 
-      <section className="grid gap-4 lg:grid-cols-[1fr_280px]">
-        <div className="flex min-h-[520px] flex-col gap-3">
+      <section className={sidebarOpen ? "grid gap-4 lg:grid-cols-[1fr_280px]" : "grid grid-cols-1 gap-4"}>
+        <div
+          className={
+            isFullscreen
+              ? "fixed inset-0 z-50 flex h-screen w-screen flex-col gap-2.5 bg-slate-950 p-3 text-slate-100"
+              : "flex min-h-[620px] flex-col gap-3"
+          }
+        >
           {history ? (
             <>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-xl font-semibold text-slate-900">
-                  {history.symbol.displayName}
-                  <span dir="ltr" className="mr-2 inline-block text-sm font-normal text-slate-500">
-                    {history.symbol.exchangePair}
-                  </span>
-                </h2>
-                <Badge variant={history.source === "cache" ? "success" : "info"}>
-                  {history.source === "cache" ? (
-                    <span className="inline-flex items-center gap-1">
-                      <Database className="h-3 w-3" /> از کش SQL
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2
+                    className={`text-xl font-semibold ${
+                      isFullscreen ? "text-slate-100" : "text-slate-900"
+                    }`}
+                  >
+                    {history.symbol.displayName}
+                    <span
+                      dir="ltr"
+                      className={`mr-2 inline-block text-sm font-normal ${
+                        isFullscreen ? "text-slate-400" : "text-slate-500"
+                      }`}
+                    >
+                      {history.symbol.exchangePair}
                     </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1">
-                      <Download className="h-3 w-3" /> دریافت و ذخیره شد
-                    </span>
-                  )}
-                </Badge>
-                <Badge variant="outline" dir="ltr">
-                  {history.timeframe}
-                </Badge>
-                <Badge variant="secondary">
-                  {history.candleCount.toLocaleString("fa-IR")} کندل
-                </Badge>
-                {lastPrice != null && (
-                  <Badge variant="outline">
-                    آخرین قیمت:{" "}
-                    <span dir="ltr" className="mr-1 font-mono">
-                      {formatPrice(lastPrice)}
-                    </span>
+                  </h2>
+                  <Badge variant={history.source === "cache" ? "success" : "info"}>
+                    {history.source === "cache" ? (
+                      <span className="inline-flex items-center gap-1">
+                        <Database className="h-3 w-3" /> از کش SQL
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1">
+                        <Download className="h-3 w-3" /> دریافت و ذخیره شد
+                      </span>
+                    )}
                   </Badge>
-                )}
+                  <Badge
+                    variant="outline"
+                    dir="ltr"
+                    className={isFullscreen ? "border-slate-700 text-slate-200" : undefined}
+                  >
+                    {history.timeframe}
+                  </Badge>
+                  <Badge variant="secondary">
+                    {history.candleCount.toLocaleString("fa-IR")} کندل
+                  </Badge>
+                  {liveConnected && (
+                    <Badge variant="success" className="gap-1.5">
+                      <span className="relative flex h-2 w-2">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-75" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-600" />
+                      </span>
+                      زنده (Live)
+                    </Badge>
+                  )}
+                  {lastPrice != null && (
+                    <Badge
+                      variant="outline"
+                      className={`transition-colors duration-300 ${
+                        priceFlash === "up"
+                          ? "border-emerald-400 bg-emerald-100 text-emerald-900"
+                          : priceFlash === "down"
+                            ? "border-red-400 bg-red-100 text-red-900"
+                            : isFullscreen
+                              ? "border-slate-700 bg-slate-900 text-slate-100"
+                              : ""
+                      }`}
+                    >
+                      آخرین قیمت:{" "}
+                      <span dir="ltr" className="mr-1 font-mono">
+                        {formatPrice(lastPrice)}
+                      </span>
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isFullscreen && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={showPriceAction ? "default" : "outline"}
+                      disabled={loading || paLoading}
+                      onClick={() => void togglePriceAction()}
+                      className={`gap-1.5 ${
+                        !showPriceAction ? "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800" : ""
+                      }`}
+                    >
+                      {paLoading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Activity className="h-3.5 w-3.5" />
+                      )}
+                      پرایس اکشن
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setIsFullscreen((v) => !v)}
+                    title={isFullscreen ? "خروج از حالت تمام‌صفحه (Esc)" : "بزرگ‌نمایی تمام‌صفحه"}
+                    className={`gap-1.5 ${
+                      isFullscreen
+                        ? "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800"
+                        : ""
+                    }`}
+                  >
+                    {isFullscreen ? (
+                      <>
+                        <Minimize2 className="h-3.5 w-3.5" />
+                        خروج (Esc)
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="h-3.5 w-3.5" />
+                        تمام‌صفحه
+                      </>
+                    )}
+                  </Button>
+                </div>
               </div>
 
-              {paSummary && (
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white/80 px-3 py-2 text-xs">
+              {showPriceAction && paSummary && (
+                <div
+                  className={`flex flex-wrap items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs ${
+                    isFullscreen
+                      ? "border-slate-800 bg-slate-900/90 text-slate-200"
+                      : "border-slate-200 bg-white/90 text-slate-700"
+                  }`}
+                >
                   <Badge
                     variant={
                       paSummary.bias === "bullish"
@@ -418,48 +619,63 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
                         : undefined
                     }
                   >
-                    ساختار بازار: {paSummary.biasText}
+                    ساختار: {paSummary.biasText}
                   </Badge>
-                  <Badge variant="outline">
-                    نزدیک‌ترین حمایت:{" "}
-                    <span dir="ltr" className="mr-1 font-mono text-emerald-700">
-                      {paSummary.nearestSupport != null ? formatPrice(paSummary.nearestSupport) : "—"}
-                    </span>
-                  </Badge>
-                  <Badge variant="outline">
-                    نزدیک‌ترین مقاومت:{" "}
-                    <span dir="ltr" className="mr-1 font-mono text-rose-700">
-                      {paSummary.nearestResistance != null ? formatPrice(paSummary.nearestResistance) : "—"}
-                    </span>
-                  </Badge>
-                  <Badge variant="info">
-                    FVG باز: {paSummary.openFvgs.toLocaleString("fa-IR")}
-                  </Badge>
-                  <Badge variant="secondary">
-                    OB باز: {paSummary.openObs.toLocaleString("fa-IR")}
-                  </Badge>
-                  {paSummary.pdh != null && paSummary.pdl != null && (
-                    <Badge variant="outline">
-                      PDH / PDL:{" "}
-                      <span dir="ltr" className="mr-1 font-mono">
-                        {formatPrice(paSummary.pdh)} / {formatPrice(paSummary.pdl)}
-                      </span>
-                    </Badge>
-                  )}
+
+                  <span
+                    className={`mx-1 h-4 w-px ${isFullscreen ? "bg-slate-700" : "bg-slate-200"}`}
+                  />
+
+                  {PA_LAYER_ITEMS.map((item) => {
+                    const active = paLayers[item.key];
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleLayer(item.key)}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                          active
+                            ? isFullscreen
+                              ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200"
+                              : "border-slate-900 bg-slate-900 text-white"
+                            : isFullscreen
+                              ? "border-slate-700 bg-slate-800/70 text-slate-400 hover:text-slate-200"
+                              : "border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            active ? item.dotClass : "bg-slate-400/60"
+                          }`}
+                        />
+                        {item.label}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 
-              <div dir="ltr" className="w-full">
+              <div dir="ltr" className={isFullscreen ? "flex min-h-0 flex-1 w-full" : "w-full"}>
                 <CandleChart
                   candles={history.candles}
                   symbolLabel={`${history.symbol.exchangePair} · ${history.timeframe}`}
+                  symbol={history.symbol.exchangePair}
+                  timeframe={history.timeframe}
                   priceAction={priceAction}
                   showPriceAction={showPriceAction}
+                  layers={paLayers}
+                  isFullscreen={isFullscreen}
+                  height={chartHeight}
+                  onHeightChange={handleHeightChange}
+                  onResetHeight={handleResetHeight}
+                  onLiveTick={handleLiveTick}
+                  onStreamStatusChange={setLiveConnected}
                 />
               </div>
             </>
           ) : (
-            <div className="flex min-h-[520px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white/60 px-6 text-center">
+            <div className="flex min-h-[620px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white/60 px-6 text-center">
               <p className="text-lg font-medium text-slate-800">هنوز نموداری بارگذاری نشده است</p>
               <p className="mt-1 max-w-md text-sm text-slate-500">
                 نمادهایی مانند <span className="font-medium text-slate-700">سولانا (solana)</span>،{" "}
@@ -478,45 +694,47 @@ export function MarketTerminal({ embedded = false }: { embedded?: boolean } = {}
           )}
         </div>
 
-        <aside className="rounded-xl border border-slate-200 bg-white/80 p-4">
-          <h3 className="text-sm font-semibold text-slate-500">ذخیره‌شده در SQL Server</h3>
-          <div className="mt-3 space-y-2">
-            {cached.length === 0 && (
-              <p className="text-sm text-slate-500">
-                هنوز نمادی کش نشده است. یک نماد را بارگذاری کنید تا در پایگاه داده ذخیره شود.
-              </p>
-            )}
-            {cached.map((item) => (
-              <button
-                key={item.symbol.id}
-                type="button"
-                className="w-full rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-right transition hover:border-emerald-200 hover:bg-emerald-50/60"
-                onClick={() =>
-                  void loadHistory(
-                    item.symbol.queryName || item.symbol.exchangePair,
-                    item.cachedTimeframes.includes(timeframe)
-                      ? timeframe
-                      : item.cachedTimeframes[0] ?? "1d",
-                    false
-                  )
-                }
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-slate-800">{item.symbol.displayName}</span>
-                  <span className="text-[11px] text-slate-400">
-                    {item.symbol.assetClass === "crypto" ? "رمزارز" : "فارکس / کالا"}
-                  </span>
-                </div>
-                <p dir="ltr" className="mt-1 text-right text-xs text-slate-500">
-                  {item.symbol.exchangePair}
+        {sidebarOpen && !isFullscreen && (
+          <aside className="rounded-xl border border-slate-200 bg-white/80 p-4">
+            <h3 className="text-sm font-semibold text-slate-500">ذخیره‌شده در SQL Server</h3>
+            <div className="mt-3 space-y-2">
+              {cached.length === 0 && (
+                <p className="text-sm text-slate-500">
+                  هنوز نمادی کش نشده است. یک نماد را بارگذاری کنید تا در پایگاه داده ذخیره شود.
                 </p>
-                <p dir="ltr" className="mt-1 text-right text-[11px] text-emerald-700">
-                  {item.cachedTimeframes.join(" · ")}
-                </p>
-              </button>
-            ))}
-          </div>
-        </aside>
+              )}
+              {cached.map((item) => (
+                <button
+                  key={item.symbol.id}
+                  type="button"
+                  className="w-full rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-right transition hover:border-emerald-200 hover:bg-emerald-50/60"
+                  onClick={() =>
+                    void loadHistory(
+                      item.symbol.queryName || item.symbol.exchangePair,
+                      item.cachedTimeframes.includes(timeframe)
+                        ? timeframe
+                        : item.cachedTimeframes[0] ?? "1d",
+                      false
+                    )
+                  }
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-slate-800">{item.symbol.displayName}</span>
+                    <span className="text-[11px] text-slate-400">
+                      {item.symbol.assetClass === "crypto" ? "رمزارز" : "فارکس / کالا"}
+                    </span>
+                  </div>
+                  <p dir="ltr" className="mt-1 text-right text-xs text-slate-500">
+                    {item.symbol.exchangePair}
+                  </p>
+                  <p dir="ltr" className="mt-1 text-right text-[11px] text-emerald-700">
+                    {item.cachedTimeframes.join(" · ")}
+                  </p>
+                </button>
+              ))}
+            </div>
+          </aside>
+        )}
       </section>
     </div>
   );

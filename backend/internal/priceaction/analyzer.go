@@ -52,6 +52,198 @@ func Analyze(candles []models.Candle, timeframe string, cfg Config) Analysis {
 	return out
 }
 
+// FilterAnalysis prunes an Analysis down to the most relevant levels and recent
+// structure events near currentPrice so chart overlays stay uncluttered.
+func FilterAnalysis(a Analysis, currentPrice float64, opts FilterOptions) Analysis {
+	maxZones := opts.MaxZones
+	if maxZones <= 0 {
+		maxZones = DefaultFilterOptions().MaxZones
+	}
+
+	out := a
+	out.FVGs = filterZonesByProximity(
+		a.FVGs,
+		func(f FVG) (bool, float64, float64, time.Time) {
+			return f.Mitigated, f.Bottom, f.Top, f.StartTime
+		},
+		currentPrice,
+		opts.OnlyActive,
+		maxZones,
+	)
+	out.OrderBlocks = filterZonesByProximity(
+		a.OrderBlocks,
+		func(ob OrderBlock) (bool, float64, float64, time.Time) {
+			return ob.Mitigated, ob.Bottom, ob.Top, ob.StartTime
+		},
+		currentPrice,
+		opts.OnlyActive,
+		maxZones,
+	)
+
+	srCap := maxZones
+	if maxZones == 3 {
+		srCap = 4
+	}
+	out.SRZones = filterSRZones(a.SRZones, currentPrice, srCap)
+
+	structCap := maxZones * 2
+	if maxZones <= 3 && structCap > 6 {
+		structCap = 6
+	}
+	if len(a.StructureEvents) > structCap {
+		clipped := make([]StructureEvent, structCap)
+		copy(clipped, a.StructureEvents[len(a.StructureEvents)-structCap:])
+		out.StructureEvents = clipped
+	} else {
+		clipped := make([]StructureEvent, len(a.StructureEvents))
+		copy(clipped, a.StructureEvents)
+		out.StructureEvents = clipped
+	}
+
+	swingCap := structCap * 2
+	if swingCap < 8 {
+		swingCap = 8
+	}
+	if len(a.Swings) > swingCap {
+		swings := make([]Swing, swingCap)
+		copy(swings, a.Swings[len(a.Swings)-swingCap:])
+		out.Swings = swings
+	} else {
+		swings := make([]Swing, len(a.Swings))
+		copy(swings, a.Swings)
+		out.Swings = swings
+	}
+
+	out.LiquidityLevels = filterLiquidityLevels(a.LiquidityLevels, currentPrice, srCap)
+	return out
+}
+
+func intervalDistance(price, bottom, top float64) float64 {
+	if price <= 0 {
+		return 0
+	}
+	if price < bottom {
+		return bottom - price
+	}
+	if price > top {
+		return price - top
+	}
+	return 0
+}
+
+func filterZonesByProximity[T any](
+	items []T,
+	meta func(T) (mitigated bool, bottom, top float64, start time.Time),
+	currentPrice float64,
+	onlyActive bool,
+	limit int,
+) []T {
+	candidates := make([]T, 0, len(items))
+	for _, it := range items {
+		mitigated, _, _, _ := meta(it)
+		if onlyActive && mitigated {
+			continue
+		}
+		candidates = append(candidates, it)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		mi, bi, ti, si := meta(candidates[i])
+		mj, bj, tj, sj := meta(candidates[j])
+		if mi != mj {
+			return !mi
+		}
+		if currentPrice > 0 {
+			di := intervalDistance(currentPrice, bi, ti)
+			dj := intervalDistance(currentPrice, bj, tj)
+			if di != dj {
+				return di < dj
+			}
+		}
+		return si.After(sj)
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	return candidates
+}
+
+func filterSRZones(zones []SRZone, currentPrice float64, limit int) []SRZone {
+	if len(zones) == 0 || limit <= 0 {
+		return []SRZone{}
+	}
+	if currentPrice <= 0 {
+		cp := make([]SRZone, len(zones))
+		copy(cp, zones)
+		if len(cp) > limit {
+			cp = cp[:limit]
+		}
+		return cp
+	}
+
+	var below, above []SRZone
+	for _, z := range zones {
+		if z.Price <= currentPrice {
+			below = append(below, z)
+		} else {
+			above = append(above, z)
+		}
+	}
+
+	sortByProximity := func(list []SRZone) {
+		sort.SliceStable(list, func(i, j int) bool {
+			di := math.Abs(list[i].Price - currentPrice)
+			dj := math.Abs(list[j].Price - currentPrice)
+			if di != dj {
+				return di < dj
+			}
+			if list[i].Touches != list[j].Touches {
+				return list[i].Touches > list[j].Touches
+			}
+			return list[i].LastTouch.After(list[j].LastTouch)
+		})
+	}
+	sortByProximity(below)
+	sortByProximity(above)
+
+	out := make([]SRZone, 0, limit)
+	bi, ai := 0, 0
+	for len(out) < limit && (bi < len(below) || ai < len(above)) {
+		if bi < len(below) && (ai >= len(above) || len(out)%2 == 0) {
+			out = append(out, below[bi])
+			bi++
+			continue
+		}
+		if ai < len(above) {
+			out = append(out, above[ai])
+			ai++
+		}
+	}
+	sortByProximity(out)
+	return out
+}
+
+func filterLiquidityLevels(levels []LiquidityLevel, currentPrice float64, limit int) []LiquidityLevel {
+	candidates := make([]LiquidityLevel, len(levels))
+	copy(candidates, levels)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].Swept != candidates[j].Swept {
+			return !candidates[i].Swept
+		}
+		if currentPrice > 0 {
+			di := math.Abs(candidates[i].Price - currentPrice)
+			dj := math.Abs(candidates[j].Price - currentPrice)
+			if di != dj {
+				return di < dj
+			}
+		}
+		return candidates[i].Touches > candidates[j].Touches
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	return candidates
+}
+
 func normalizeConfig(cfg Config) Config {
 	def := DefaultConfig()
 	if cfg.PivotLeft <= 0 {

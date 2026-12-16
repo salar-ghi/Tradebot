@@ -209,6 +209,8 @@ export type PriceActionResponse = {
   timeframe: string;
   lookback: number;
   candleCount: number;
+  onlyActive?: boolean;
+  maxZones?: number;
   bias: PriceActionDirection;
   atr: number;
   swings: SwingPoint[];
@@ -280,11 +282,19 @@ export function fetchCachedSymbols() {
   return getJSON<{ symbols: SymbolSummary[] }>("/api/symbols");
 }
 
-export function fetchPriceAction(symbol: string, timeframe: string, lookback = 500) {
+export function fetchPriceAction(
+  symbol: string,
+  timeframe: string,
+  lookback = 500,
+  onlyActive = true,
+  maxZones = 3
+) {
   const params = new URLSearchParams({
     symbol,
     timeframe,
     lookback: String(lookback),
+    onlyActive: String(onlyActive),
+    maxZones: String(maxZones),
   });
   return getJSON<PriceActionResponse>(`/api/price-action?${params.toString()}`);
 }
@@ -307,6 +317,27 @@ export function triggerKillSwitch() {
 
 export function fetchBotPredictions(limit = 100) {
   return getJSON<{ predictions: PredictionItem[] }>(`/api/bot/predictions?limit=${limit}`);
+}
+
+export type LiveCandleEvent = {
+  symbol: string;
+  timeframe: string;
+  openTime: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  isClosed: boolean;
+};
+
+export function streamURL(symbol: string, timeframe: string): string {
+  const params = new URLSearchParams({ symbol, timeframe });
+  return `${API_BASE}/api/stream?${params.toString()}`;
+}
+
+export function botStreamURL(): string {
+  return `${API_BASE}/api/bot/stream`;
 }
 
 export function fetchBotStrategyStats() {

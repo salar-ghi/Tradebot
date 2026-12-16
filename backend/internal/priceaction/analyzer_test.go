@@ -201,3 +201,76 @@ func TestAnalyze_LiquiditySRAndSessions(t *testing.T) {
 		t.Fatalf("expected S/R zones, got none")
 	}
 }
+
+func TestFilterAnalysis_OnlyActiveAndNearestZones(t *testing.T) {
+	base := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	raw := Analysis{
+		Bias: DirectionBullish,
+		StructureEvents: []StructureEvent{
+			{Type: StructureBOS, Price: 80, Time: base.Add(1 * time.Hour), Index: 1},
+			{Type: StructureCHoCH, Price: 82, Time: base.Add(2 * time.Hour), Index: 2},
+			{Type: StructureBOS, Price: 85, Time: base.Add(3 * time.Hour), Index: 3},
+			{Type: StructureBOS, Price: 88, Time: base.Add(4 * time.Hour), Index: 4},
+			{Type: StructureCHoCH, Price: 92, Time: base.Add(5 * time.Hour), Index: 5},
+			{Type: StructureBOS, Price: 95, Time: base.Add(6 * time.Hour), Index: 6},
+			{Type: StructureBOS, Price: 98, Time: base.Add(7 * time.Hour), Index: 7},
+			{Type: StructureBOS, Price: 101, Time: base.Add(8 * time.Hour), Index: 8},
+		},
+		FVGs: []FVG{
+			{Direction: DirectionBullish, Bottom: 99, Top: 100, StartTime: base, Mitigated: true},
+			{Direction: DirectionBullish, Bottom: 70, Top: 72, StartTime: base.Add(1 * time.Hour), Mitigated: false},
+			{Direction: DirectionBullish, Bottom: 96, Top: 98, StartTime: base.Add(2 * time.Hour), Mitigated: false},
+			{Direction: DirectionBearish, Bottom: 103, Top: 105, StartTime: base.Add(3 * time.Hour), Mitigated: false},
+			{Direction: DirectionBullish, Bottom: 91, Top: 93, StartTime: base.Add(4 * time.Hour), Mitigated: false},
+		},
+		OrderBlocks: []OrderBlock{
+			{Direction: DirectionBullish, Bottom: 99.5, Top: 100.5, StartTime: base, Mitigated: true},
+			{Direction: DirectionBullish, Bottom: 60, Top: 62, StartTime: base.Add(1 * time.Hour), Mitigated: false},
+			{Direction: DirectionBullish, Bottom: 95, Top: 97, StartTime: base.Add(2 * time.Hour), Mitigated: false},
+			{Direction: DirectionBearish, Bottom: 104, Top: 106, StartTime: base.Add(3 * time.Hour), Mitigated: false},
+			{Direction: DirectionBullish, Bottom: 92, Top: 94, StartTime: base.Add(4 * time.Hour), Mitigated: false},
+		},
+		SRZones: []SRZone{
+			{Kind: "support", Price: 65, Touches: 6},
+			{Kind: "support", Price: 94, Touches: 3},
+			{Kind: "support", Price: 98, Touches: 2},
+			{Kind: "resistance", Price: 102, Touches: 3},
+			{Kind: "resistance", Price: 108, Touches: 2},
+			{Kind: "resistance", Price: 140, Touches: 7},
+		},
+	}
+
+	filtered := FilterAnalysis(raw, 100.0, DefaultFilterOptions())
+	if len(filtered.FVGs) != 3 {
+		t.Fatalf("FVGs len = %d, want 3", len(filtered.FVGs))
+	}
+	for _, f := range filtered.FVGs {
+		if f.Mitigated || f.Bottom == 70 {
+			t.Fatalf("unexpected FVG in nearest-3 active set: %+v", f)
+		}
+	}
+	if len(filtered.OrderBlocks) != 3 {
+		t.Fatalf("OrderBlocks len = %d, want 3", len(filtered.OrderBlocks))
+	}
+	for _, ob := range filtered.OrderBlocks {
+		if ob.Mitigated || ob.Bottom == 60 {
+			t.Fatalf("unexpected OB in nearest-3 active set: %+v", ob)
+		}
+	}
+	if len(filtered.StructureEvents) != 6 || filtered.StructureEvents[0].Price != 85 || filtered.StructureEvents[5].Price != 101 {
+		t.Fatalf("StructureEvents = %+v, want last 6 events ending at 101", filtered.StructureEvents)
+	}
+	if len(filtered.SRZones) != 4 {
+		t.Fatalf("SRZones len = %d, want 4", len(filtered.SRZones))
+	}
+	for _, z := range filtered.SRZones {
+		if z.Price == 65 || z.Price == 140 {
+			t.Fatalf("expected far S/R levels (65/140) filtered out around 100, got %+v", filtered.SRZones)
+		}
+	}
+
+	withMitigated := FilterAnalysis(raw, 100.0, FilterOptions{OnlyActive: false, MaxZones: 2})
+	if len(withMitigated.FVGs) != 2 || len(withMitigated.OrderBlocks) != 2 || len(withMitigated.SRZones) != 2 || len(withMitigated.StructureEvents) != 4 {
+		t.Fatalf("maxZones=2 counts mismatch: fvg=%d ob=%d sr=%d struct=%d", len(withMitigated.FVGs), len(withMitigated.OrderBlocks), len(withMitigated.SRZones), len(withMitigated.StructureEvents))
+	}
+}

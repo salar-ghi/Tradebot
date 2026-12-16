@@ -38,19 +38,22 @@ func main() {
 	}
 	log.Println("SQL Server connected and schema ready")
 
-	historySvc := service.NewHistoryService(store, market.NewClient(), market.NewYahooClient())
+	yahooClient := market.NewYahooClient()
+	historySvc := service.NewHistoryService(store, market.NewClient(), yahooClient)
+	streamHub := market.NewStreamHub(yahooClient, store, market.DefaultStreamConfig())
 	paperBroker := engine.NewPaperBroker(store, 10000.0)
 	botEngine := engine.NewEngine(store, historySvc, paperBroker, risk.NewManager(risk.DefaultConfig()))
+	botEngine.AttachStreamHub(streamHub)
 
 	api := handlers.NewAPI(historySvc)
 	api.SetBot(botEngine)
+	api.SetStreamHub(streamHub)
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.Timeout(120 * time.Second))
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"http://localhost:3000", "http://127.0.0.1:3000"},
 		AllowedMethods:   []string{"GET", "POST", "OPTIONS"},
@@ -59,20 +62,27 @@ func main() {
 		MaxAge:           300,
 	}))
 
-	r.Get("/health", api.Health)
-	r.Get("/api/timeframes", api.Timeframes)
-	r.Get("/api/search", api.Search)
-	r.Get("/api/symbols", api.CachedSymbols)
-	r.Get("/api/history", api.History)
-	r.Get("/api/price-action", api.PriceAction)
-	r.Post("/api/backtest", api.RunBacktest)
-	r.Get("/api/backtest/runs", api.BacktestRuns)
-	r.Get("/api/bot/status", api.BotStatus)
-	r.Post("/api/bot/start", api.BotStart)
-	r.Post("/api/bot/stop", api.BotStop)
-	r.Post("/api/bot/kill-switch", api.BotKillSwitch)
-	r.Get("/api/bot/predictions", api.BotPredictions)
-	r.Get("/api/bot/strategy-stats", api.BotStrategyStats)
+	// Long-lived SSE endpoints must not be wrapped by middleware.Timeout.
+	r.Get("/api/stream", api.Stream)
+	r.Get("/api/bot/stream", api.BotStream)
+
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.Timeout(120 * time.Second))
+		r.Get("/health", api.Health)
+		r.Get("/api/timeframes", api.Timeframes)
+		r.Get("/api/search", api.Search)
+		r.Get("/api/symbols", api.CachedSymbols)
+		r.Get("/api/history", api.History)
+		r.Get("/api/price-action", api.PriceAction)
+		r.Post("/api/backtest", api.RunBacktest)
+		r.Get("/api/backtest/runs", api.BacktestRuns)
+		r.Get("/api/bot/status", api.BotStatus)
+		r.Post("/api/bot/start", api.BotStart)
+		r.Post("/api/bot/stop", api.BotStop)
+		r.Post("/api/bot/kill-switch", api.BotKillSwitch)
+		r.Get("/api/bot/predictions", api.BotPredictions)
+		r.Get("/api/bot/strategy-stats", api.BotStrategyStats)
+	})
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -92,6 +102,7 @@ func main() {
 	<-stop
 
 	_, _ = botEngine.Stop()
+	streamHub.Close()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)

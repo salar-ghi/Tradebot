@@ -28,6 +28,8 @@ type PriceActionResponse struct {
 	Timeframe   string        `json:"timeframe"`
 	Lookback    int           `json:"lookback"`
 	CandleCount int           `json:"candleCount"`
+	OnlyActive  bool          `json:"onlyActive"`
+	MaxZones    int           `json:"maxZones"`
 	priceaction.Analysis
 }
 
@@ -245,7 +247,7 @@ func (s *HistoryService) Timeframes() []string {
 	return market.SupportedTimeframes
 }
 
-func (s *HistoryService) PriceAction(ctx context.Context, query, timeframe string, lookback int) (*PriceActionResponse, error) {
+func (s *HistoryService) PriceAction(ctx context.Context, query, timeframe string, lookback int, opts priceaction.FilterOptions) (*PriceActionResponse, error) {
 	rawTF := strings.TrimSpace(timeframe)
 	if rawTF == "" {
 		timeframe = "1d"
@@ -263,6 +265,9 @@ func (s *HistoryService) PriceAction(ctx context.Context, query, timeframe strin
 
 	if lookback <= 0 {
 		return nil, newServiceError(ErrInvalidInput, "lookback must be a positive integer", nil)
+	}
+	if opts.MaxZones <= 0 {
+		opts.MaxZones = priceaction.DefaultFilterOptions().MaxZones
 	}
 
 	res, ok := market.Resolve(query)
@@ -290,12 +295,26 @@ func (s *HistoryService) PriceAction(ctx context.Context, query, timeframe strin
 		candles = candles[len(candles)-lookback:]
 	}
 
-	analysis := priceaction.AnalyzeDefault(candles, timeframe)
+	latest := candles[0]
+	for _, c := range candles[1:] {
+		if c.OpenTime.After(latest.OpenTime) {
+			latest = c
+		}
+	}
+
+	cfg := priceaction.DefaultConfig()
+	cfg.MaxSRZones = 30
+	cfg.MaxLiquidityLevels = 30
+	rawAnalysis := priceaction.Analyze(candles, timeframe, cfg)
+	analysis := priceaction.FilterAnalysis(rawAnalysis, latest.Close, opts)
+
 	return &PriceActionResponse{
 		Symbol:      *sym,
 		Timeframe:   timeframe,
 		Lookback:    lookback,
 		CandleCount: len(candles),
+		OnlyActive:  opts.OnlyActive,
+		MaxZones:    opts.MaxZones,
 		Analysis:    analysis,
 	}, nil
 }
