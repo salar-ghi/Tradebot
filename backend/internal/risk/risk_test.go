@@ -224,3 +224,99 @@ func TestEvaluateOrder_ATRBasedSizingBounds(t *testing.T) {
 		t.Fatalf("expected higher ATR volatility to reduce position quantity (high=%.2f vs low=%.2f)", highVol.Quantity, lowVol.Quantity)
 	}
 }
+
+func TestEvaluateOrder_HWMThrottleAndLive30BarCorrelation(t *testing.T) {
+	mgr := NewManager(DefaultConfig())
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	sol := models.Symbol{ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+
+	// 1. Set HWM at 10,000 => full 1.0x risk scaler.
+	base := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol: sol, Direction: "LONG", EntryPrice: 100, StopLoss: 95, TakeProfit: 112.5, ExpectedRR: 2.5, Equity: 10000, Now: now,
+	})
+	if !base.Approved || base.RiskScaler != 1.0 || base.HWMEquity != 10000 {
+		t.Fatalf("expected base approval with HWM=10000 scaler=1.0, got %+v", base)
+	}
+
+	// 2. Drawdown to 9,450 (-5.5% from HWM) => throttle cuts risk in half (0.5x).
+	throttled := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol: sol, Direction: "LONG", EntryPrice: 100, StopLoss: 95, TakeProfit: 112.5, ExpectedRR: 2.5, Equity: 9450, Now: now,
+	})
+	if !throttled.Approved || throttled.RiskScaler != 0.5 || math.Abs(throttled.RiskPct-(base.RiskPct*0.5)) > 1e-6 {
+		t.Fatalf("expected 0.5x HWM risk throttle at -5.5%% drawdown, got base=%.4f%% throttled=%+v", base.RiskPct, throttled)
+	}
+
+	// 3. Partial recovery to 9,700 (-3% from HWM) => stays throttled (hysteresis until > -2%).
+	mid := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol: sol, Direction: "LONG", EntryPrice: 100, StopLoss: 95, TakeProfit: 112.5, ExpectedRR: 2.5, Equity: 9700, Now: now,
+	})
+	if mid.RiskScaler != 0.5 {
+		t.Fatalf("expected throttle to stay active at -3%% from HWM, got scaler=%.2f", mid.RiskScaler)
+	}
+
+	// 4. Recovery to 9,850 (-1.5% > -2% from HWM) => restores full 1.0x risk scaler.
+	recovered := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol: sol, Direction: "LONG", EntryPrice: 100, StopLoss: 95, TakeProfit: 112.5, ExpectedRR: 2.5, Equity: 9850, Now: now,
+	})
+	if recovered.RiskScaler != 1.0 {
+		t.Fatalf("expected throttle cleared above -2%% from HWM, got scaler=%.2f", recovered.RiskScaler)
+	}
+
+	// 5. Live 30-bar return correlation > 0.75 blocks same-direction entry even across distinct buckets (e.g. BTCUSDT vs EURUSD=X).
+	makeSeries := func(baseP, step float64, sign float64) []models.Candle {
+		out := make([]models.Candle, 35)
+		p := baseP
+		for i := range out {
+			r := 0.01 * sign
+			if i%2 == 1 {
+				r = -0.004 * sign
+			}
+			p = p * (1.0 + r + step)
+			out[i] = models.Candle{OpenTime: now.Add(time.Duration(i) * time.Hour), Close: p}
+		}
+		return out
+	}
+	corrA := makeSeries(100, 0.001, 1)
+	corrB := makeSeries(50, 0.001, 1)
+	uncorrB := makeSeries(50, 0.001, -1) // inverse returns => corr < -0.9
+
+	blocked := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol:           models.Symbol{ExchangePair: "EURUSD=X", AssetClass: models.AssetForex},
+		Direction:        "LONG",
+		EntryPrice:       1.10,
+		StopLoss:         1.09,
+		TakeProfit:       1.13,
+		ExpectedRR:       3.0,
+		Equity:           10000,
+		CandidateCandles: corrA,
+		OpenPositions: []OpenPosition{{
+			Symbol:  models.Symbol{ExchangePair: "BTCUSDT", AssetClass: models.AssetCrypto},
+			Side:    "LONG",
+			Candles: corrB,
+		}},
+		Now: now,
+	})
+	if blocked.Approved {
+		t.Fatalf("expected same-direction entry with 30-bar corr > 0.75 to be rejected, got %+v", blocked)
+	}
+
+	allowed := mgr.EvaluateOrder(OrderCheckRequest{
+		Symbol:           models.Symbol{ExchangePair: "EURUSD=X", AssetClass: models.AssetForex},
+		Direction:        "LONG",
+		EntryPrice:       1.10,
+		StopLoss:         1.09,
+		TakeProfit:       1.13,
+		ExpectedRR:       3.0,
+		Equity:           10000,
+		CandidateCandles: corrA,
+		OpenPositions: []OpenPosition{{
+			Symbol:  models.Symbol{ExchangePair: "BTCUSDT", AssetClass: models.AssetCrypto},
+			Side:    "LONG",
+			Candles: uncorrB,
+		}},
+		Now: now,
+	})
+	if !allowed.Approved {
+		t.Fatalf("expected inversely correlated pair to be allowed, got: %s", allowed.Reason)
+	}
+}

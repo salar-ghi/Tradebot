@@ -1176,6 +1176,9 @@ const docTemplate = `{
         "engine.Position": {
             "type": "object",
             "properties": {
+                "clientOrderId": {
+                    "type": "string"
+                },
                 "currentPrice": {
                     "type": "number"
                 },
@@ -2260,6 +2263,9 @@ const docTemplate = `{
         "models.Trade": {
             "type": "object",
             "properties": {
+                "clientOrderId": {
+                    "type": "string"
+                },
                 "closedAt": {
                     "type": "string"
                 },

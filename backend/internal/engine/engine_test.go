@@ -211,9 +211,10 @@ func (m *memStore) OpenPaperTrade(_ context.Context, t models.Trade) (int64, err
 		}
 	}
 	m.openTrades[id] = models.OpenPaperTrade{
-		ID:           id,
-		PredictionID: t.PredictionID,
-		Symbol:       sym,
+		ID:            id,
+		PredictionID:  t.PredictionID,
+		ClientOrderID: t.ClientOrderID,
+		Symbol:        sym,
 		Side:         t.Side,
 		Quantity:     t.Quantity,
 		EntryPrice:   t.EntryPrice,

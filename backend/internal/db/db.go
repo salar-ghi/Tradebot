@@ -111,6 +111,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		CREATE TABLE dbo.Trades (
 			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
 			PredictionId BIGINT NULL,
+			ClientOrderID NVARCHAR(80) NULL,
 			Mode NVARCHAR(20) NOT NULL,
 			SymbolId BIGINT NOT NULL,
 			Side NVARCHAR(10) NOT NULL,
@@ -130,6 +131,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 		ALTER TABLE dbo.Trades ALTER COLUMN ExitPrice FLOAT NULL;`,
 		`IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Trades') AND name = 'ClosedAt' AND is_nullable = 0)
 		ALTER TABLE dbo.Trades ALTER COLUMN ClosedAt DATETIME2 NULL;`,
+		`IF EXISTS (SELECT 1 FROM sys.tables WHERE name = 'Trades' AND schema_id = SCHEMA_ID('dbo'))
+		   AND NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Trades') AND name = 'ClientOrderID')
+		ALTER TABLE dbo.Trades ADD ClientOrderID NVARCHAR(80) NULL;`,
+		`IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_Trades_ClientOrderId' AND object_id = OBJECT_ID('dbo.Trades'))
+		CREATE UNIQUE INDEX UX_Trades_ClientOrderId ON dbo.Trades (ClientOrderID) WHERE ClientOrderID IS NOT NULL;`,
 		`IF OBJECT_ID('dbo.StrategyStats', 'U') IS NULL
 		CREATE TABLE dbo.StrategyStats (
 			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
@@ -880,18 +886,26 @@ func scanPredictions(rows *sql.Rows) ([]models.Prediction, error) {
 }
 
 func (s *Store) OpenPaperTrade(ctx context.Context, t models.Trade) (int64, error) {
+	var cid sql.NullString
+	if t.ClientOrderID != "" {
+		cid = sql.NullString{String: t.ClientOrderID, Valid: true}
+	}
 	var id int64
 	err := s.DB.QueryRowContext(ctx, `
-		INSERT INTO dbo.Trades (
-			PredictionId, Mode, SymbolId, Side, Quantity,
-			EntryPrice, ExitPrice, Fees, Slippage, PnL, PnLR, OpenedAt, ClosedAt
-		)
-		OUTPUT inserted.Id
-		VALUES (
-			@pid, @mode, @sid, @side, @qty,
-			@entry, NULL, @fees, @slip, 0, 0, @opened, NULL
-		);`,
+		IF @cid IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.Trades WHERE ClientOrderID = @cid)
+			SELECT Id FROM dbo.Trades WHERE ClientOrderID = @cid;
+		ELSE
+			INSERT INTO dbo.Trades (
+				PredictionId, ClientOrderID, Mode, SymbolId, Side, Quantity,
+				EntryPrice, ExitPrice, Fees, Slippage, PnL, PnLR, OpenedAt, ClosedAt
+			)
+			OUTPUT inserted.Id
+			VALUES (
+				@pid, @cid, @mode, @sid, @side, @qty,
+				@entry, NULL, @fees, @slip, 0, 0, @opened, NULL
+			);`,
 		sql.Named("pid", t.PredictionID),
+		sql.Named("cid", cid),
 		sql.Named("mode", t.Mode),
 		sql.Named("sid", t.SymbolID),
 		sql.Named("side", t.Side),
@@ -923,7 +937,7 @@ func (s *Store) ClosePaperTrade(ctx context.Context, id int64, exitPrice, fees, 
 func (s *Store) ListOpenPaperTrades(ctx context.Context) ([]models.OpenPaperTrade, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT
-			t.Id, t.PredictionId,
+			t.Id, t.PredictionId, ISNULL(t.ClientOrderID, ''),
 			s.Id, s.QueryName, s.DisplayName, s.ExchangePair, s.AssetClass, s.CreatedAt,
 			t.Side, t.Quantity, t.EntryPrice, t.Fees, t.Slippage, t.OpenedAt,
 			ISNULL(p.StopLoss, 0), ISNULL(p.TakeProfit, 0), ISNULL(p.StrategyId, ''), ISNULL(p.Timeframe, ''), ISNULL(p.Regime, '')
@@ -943,7 +957,7 @@ func (s *Store) ListOpenPaperTrades(ctx context.Context) ([]models.OpenPaperTrad
 		var pid sql.NullInt64
 		var asset string
 		if err := rows.Scan(
-			&item.ID, &pid,
+			&item.ID, &pid, &item.ClientOrderID,
 			&item.Symbol.ID, &item.Symbol.QueryName, &item.Symbol.DisplayName, &item.Symbol.ExchangePair, &asset, &item.Symbol.CreatedAt,
 			&item.Side, &item.Quantity, &item.EntryPrice, &item.Fees, &item.Slippage, &item.OpenedAt,
 			&item.StopLoss, &item.TakeProfit, &item.StrategyID, &item.Timeframe, &item.Regime,

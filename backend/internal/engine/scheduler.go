@@ -12,6 +12,7 @@ import (
 	"tradebot/internal/market"
 	"tradebot/internal/meta"
 	"tradebot/internal/models"
+	"tradebot/internal/notify"
 	"tradebot/internal/risk"
 	"tradebot/internal/validation"
 )
@@ -353,6 +354,17 @@ func (s *LifecycleScheduler) recordTransitionIfChanged(
 			Action:     "LIFECYCLE",
 			Reason:     fmt.Sprintf("%s -> %s (%s): %s", fromState, toState, regime, reason),
 		})
+		if toState == models.LifecycleQuarantined {
+			s.engine.notifyAsync(func(nCtx context.Context, n Notifier) error {
+				return n.NotifyStrategyQuarantined(nCtx, notify.QuarantineAlert{
+					Symbol:     pair,
+					Timeframe:  timeframe,
+					StrategyID: strategyID,
+					Regime:     regime,
+					Reason:     reason,
+				})
+			})
+		}
 	}
 	return ev, true, nil
 }

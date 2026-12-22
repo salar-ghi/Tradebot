@@ -22,6 +22,7 @@ import (
 	"tradebot/internal/handlers"
 	"tradebot/internal/market"
 	"tradebot/internal/meta"
+	"tradebot/internal/notify"
 	"tradebot/internal/risk"
 	"tradebot/internal/service"
 	"tradebot/internal/validation"
@@ -64,6 +65,16 @@ func main() {
 	botEngine := engine.NewEngine(store, historySvc, paperBroker, risk.NewManager(risk.DefaultConfig()))
 	botEngine.SetDataService(dataSvc)
 	botEngine.AttachStreamHub(streamHub)
+	tgNotifier := notify.NewTelegramNotifier(notify.TelegramConfig{
+		BotToken: cfg.TelegramBotToken,
+		ChatID:   cfg.TelegramChatID,
+	})
+	botEngine.SetNotifier(tgNotifier)
+	if tgNotifier.Enabled() {
+		log.Println("Telegram notifier enabled")
+	} else {
+		log.Println("Telegram notifier disabled (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set)")
+	}
 	lifecycleScheduler := engine.NewLifecycleScheduler(botEngine, store, store, historySvc, validatorSvc, engine.DefaultRevalidationInterval)
 	lifecycleScheduler.Start()
 

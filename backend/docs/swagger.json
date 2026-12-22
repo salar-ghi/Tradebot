@@ -1169,6 +1169,9 @@
         "engine.Position": {
             "type": "object",
             "properties": {
+                "clientOrderId": {
+                    "type": "string"
+                },
                 "currentPrice": {
                     "type": "number"
                 },
@@ -2253,6 +2256,9 @@
         "models.Trade": {
             "type": "object",
             "properties": {
+                "clientOrderId": {
+                    "type": "string"
+                },
                 "closedAt": {
                     "type": "string"
                 },

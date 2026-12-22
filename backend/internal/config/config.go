@@ -6,24 +6,28 @@ import (
 )
 
 type Config struct {
-	Port     string
-	DBHost   string
-	DBPort   int
-	DBUser   string
-	DBPass   string
-	DBName   string
-	DBEncrypt string
+	Port             string
+	DBHost           string
+	DBPort           int
+	DBUser           string
+	DBPass           string
+	DBName           string
+	DBEncrypt        string
+	TelegramBotToken string
+	TelegramChatID   string
 }
 
 func Load() Config {
 	return Config{
-		Port:      getenv("PORT", "8080"),
-		DBHost:    getenv("DB_HOST", "localhost"),
-		DBPort:    getenvInt("DB_PORT", 1433),
-		DBUser:    getenv("DB_USER", "sa"),
-		DBPass:    getenv("DB_PASSWORD", "1234512345"),
-		DBName:    getenv("DB_NAME", "TradebotDB"),
-		DBEncrypt: getenv("DB_ENCRYPT", "disable"),
+		Port:             getenv("PORT", "8080"),
+		DBHost:           getenv("DB_HOST", "localhost"),
+		DBPort:           getenvInt("DB_PORT", 1433),
+		DBUser:           getenv("DB_USER", "sa"),
+		DBPass:           getenv("DB_PASSWORD", "1234512345"),
+		DBName:           getenv("DB_NAME", "TradebotDB"),
+		DBEncrypt:        getenv("DB_ENCRYPT", "disable"),
+		TelegramBotToken: getenv("TELEGRAM_BOT_TOKEN", ""),
+		TelegramChatID:   getenv("TELEGRAM_CHAT_ID", ""),
 	}
 }
 

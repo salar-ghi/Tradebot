@@ -120,26 +120,28 @@ type EconomicEvent struct {
 }
 
 type OpenPaperTrade struct {
-	ID           int64
-	PredictionID *int64
-	Symbol       Symbol
-	Side         string
-	Quantity     float64
-	EntryPrice   float64
-	StopLoss     float64
-	TakeProfit   float64
-	Fees         float64
-	Slippage     float64
-	OpenedAt     time.Time
-	StrategyID   string
-	Timeframe    string
-	Regime       string
+	ID            int64
+	PredictionID  *int64
+	ClientOrderID string
+	Symbol        Symbol
+	Side          string
+	Quantity      float64
+	EntryPrice    float64
+	StopLoss      float64
+	TakeProfit    float64
+	Fees          float64
+	Slippage      float64
+	OpenedAt      time.Time
+	StrategyID    string
+	Timeframe     string
+	Regime        string
 }
 
 type Trade struct {
-	ID           int64     `json:"id,omitempty"`
-	PredictionID *int64    `json:"predictionId,omitempty"`
-	Mode         string    `json:"mode"` // "BACKTEST" | "PAPER" | "LIVE"
+	ID            int64     `json:"id,omitempty"`
+	PredictionID  *int64    `json:"predictionId,omitempty"`
+	ClientOrderID string    `json:"clientOrderId,omitempty"`
+	Mode          string    `json:"mode"` // "BACKTEST" | "PAPER" | "LIVE"
 	SymbolID     int64     `json:"symbolId"`
 	Side         string    `json:"side"` // "LONG" | "SHORT"
 	Quantity     float64   `json:"quantity"`

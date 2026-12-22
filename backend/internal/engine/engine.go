@@ -17,6 +17,7 @@ import (
 	"tradebot/internal/market"
 	"tradebot/internal/meta"
 	"tradebot/internal/models"
+	"tradebot/internal/notify"
 	"tradebot/internal/priceaction"
 	"tradebot/internal/risk"
 	"tradebot/internal/strategy"
@@ -121,6 +122,15 @@ type FundingProvider interface {
 	FetchFundingRate(ctx context.Context, exchangePair string) (float64, error)
 }
 
+// Notifier delivers optional headless alerts (e.g. Telegram).
+type Notifier interface {
+	NotifyTradeOpened(ctx context.Context, a notify.TradeOpenedAlert) error
+	NotifyTradeClosed(ctx context.Context, a notify.TradeClosedAlert) error
+	NotifyStrategyQuarantined(ctx context.Context, a notify.QuarantineAlert) error
+	NotifyKillSwitch(ctx context.Context, a notify.KillSwitchAlert) error
+	NotifyDailyDigest(ctx context.Context, d notify.DailyDigest) error
+}
+
 type Engine struct {
 	store     EngineStore
 	feed      HistoryFetcher
@@ -131,6 +141,7 @@ type Engine struct {
 	dataSvc     data.DataService
 	metaSel     *meta.Selector
 	lifecycle   LifecycleStore
+	notifier    Notifier
 	riskPctPerR float64
 	nowFn       func() time.Time
 
@@ -155,6 +166,7 @@ type Engine struct {
 	nextPredSubID      uint64
 	streamUnsubs       []func()
 	removeTickListener func()
+	lastDigestDate     string
 }
 
 func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, riskMgr *risk.Manager) *Engine {
@@ -206,6 +218,28 @@ func (e *Engine) SetLifecycleStore(ls LifecycleStore) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.lifecycle = ls
+}
+
+func (e *Engine) SetNotifier(n Notifier) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.notifier = n
+}
+
+func (e *Engine) notifyAsync(fn func(ctx context.Context, n Notifier) error) {
+	e.mu.Lock()
+	n := e.notifier
+	e.mu.Unlock()
+	if n == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := fn(ctx, n); err != nil {
+			log.Printf("notifier error: %v", err)
+		}
+	}()
 }
 
 func (e *Engine) WatchedTargets() (symbols, timeframes []string) {
@@ -317,11 +351,33 @@ func (e *Engine) Start(opts StartOptions) (Status, error) {
 	e.running = true
 	e.killSwitchActive = false
 	e.lastError = ""
+	if e.lastDigestDate == "" {
+		e.lastDigestDate = e.nowFn().UTC().Format("2006-01-02")
+	}
 	interval := e.pollInterval
 	symbols := append([]string(nil), e.watchedSymbols...)
 	timeframes := append([]string(nil), e.watchedTimeframes...)
 	hub := e.streamHub
 	e.mu.Unlock()
+
+	reconcileCtx, reconcileCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if resumed, recErr := e.broker.Reconcile(reconcileCtx); recErr != nil {
+		log.Printf("engine broker reconcile warning: %v", recErr)
+		e.mu.Lock()
+		e.lastError = fmt.Sprintf("reconcile: %v", recErr)
+		e.mu.Unlock()
+	} else if len(resumed) > 0 {
+		e.mu.Lock()
+		e.pendingDirty = true
+		e.mu.Unlock()
+		e.logDecision(DecisionLog{
+			Time:   e.nowFn(),
+			Symbol: "ALL",
+			Action: "RECONCILED",
+			Reason: fmt.Sprintf("resumed %d open paper position(s) from database", len(resumed)),
+		})
+	}
+	reconcileCancel()
 
 	if hub != nil {
 		e.startWatchStreams(hub, symbols, timeframes)
@@ -442,6 +498,12 @@ func (e *Engine) KillSwitch(ctx context.Context) (KillSwitchResponse, error) {
 	})
 
 	status, err := e.Status(ctx)
+	e.notifyAsync(func(nCtx context.Context, n Notifier) error {
+		return n.NotifyKillSwitch(nCtx, notify.KillSwitchAlert{
+			ClosedPositions: closedCount,
+			Equity:          status.Equity,
+		})
+	})
 	return KillSwitchResponse{
 		Status:          status,
 		ClosedPositions: closedCount,
@@ -507,8 +569,87 @@ func (e *Engine) workerLoop(ctx context.Context, doneCh chan struct{}, pollInter
 			if err := e.RunTick(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("engine tick error: %v", err)
 			}
+			if err := e.maybeSendDailyDigest(ctx, e.nowFn()); err != nil && ctx.Err() == nil {
+				log.Printf("daily digest error: %v", err)
+			}
 		}
 	}
+}
+
+func (e *Engine) maybeSendDailyDigest(ctx context.Context, now time.Time) error {
+	nowUTC := now.UTC()
+	today := nowUTC.Format("2006-01-02")
+	e.mu.Lock()
+	last := e.lastDigestDate
+	if last == "" {
+		e.lastDigestDate = today
+		e.mu.Unlock()
+		return nil
+	}
+	if today == last {
+		e.mu.Unlock()
+		return nil
+	}
+	e.lastDigestDate = today
+	n := e.notifier
+	e.mu.Unlock()
+
+	if n == nil {
+		return nil
+	}
+	reportDay := nowUTC.Add(-24 * time.Hour).UTC().Truncate(24 * time.Hour)
+	return e.SendDailyDigest(ctx, reportDay)
+}
+
+// SendDailyDigest computes and sends the daily 00:00 UTC performance summary for reportDayUTC.
+func (e *Engine) SendDailyDigest(ctx context.Context, reportDayUTC time.Time) error {
+	e.mu.Lock()
+	n := e.notifier
+	e.mu.Unlock()
+	if n == nil {
+		return nil
+	}
+	bal, err := e.broker.GetBalance(ctx)
+	if err != nil {
+		return err
+	}
+	openPos, err := e.broker.GetOpenPositions(ctx)
+	if err != nil {
+		return err
+	}
+	preds, err := e.store.ListPredictions(ctx, 0, "", "", "", 500)
+	if err != nil {
+		return err
+	}
+
+	dayStart := reportDayUTC.UTC().Truncate(24 * time.Hour)
+	dayEnd := dayStart.Add(24 * time.Hour)
+	wins, losses := 0, 0
+	for _, p := range preds {
+		if p.ResolvedAt == nil {
+			continue
+		}
+		rt := p.ResolvedAt.UTC()
+		if rt.Before(dayStart) || !rt.Before(dayEnd) {
+			continue
+		}
+		if p.Status == "WIN" {
+			wins++
+		} else if p.Status == "LOSS" {
+			losses++
+		}
+	}
+	dailyPct := risk.DailyDrawdownPct(bal.Equity, bal.DailyClosedPnL, bal.UnrealizedPnL)
+	return n.NotifyDailyDigest(ctx, notify.DailyDigest{
+		Date:          dayStart.Format("2006-01-02"),
+		Equity:        bal.Equity,
+		DailyPnL:      bal.DailyClosedPnL + bal.UnrealizedPnL,
+		DailyPnLPct:   dailyPct,
+		ClosedTrades:  wins + losses,
+		Wins:          wins,
+		Losses:        losses,
+		OpenPositions: len(openPos),
+	})
 }
 
 // RunTick refreshes latest candles, grades pending predictions/positions, updates
@@ -780,7 +921,19 @@ func (e *Engine) evaluateSnapshot(
 				}
 				riskPositions := make([]risk.OpenPosition, 0, len(openPos))
 				for _, p := range openPos {
-					riskPositions = append(riskPositions, risk.OpenPosition{Symbol: p.Symbol, Side: p.Side})
+					var posCandles []models.Candle
+					posTF := p.Timeframe
+					if posTF == "" {
+						posTF = tf
+					}
+					if c, cErr := e.store.GetCandles(ctx, p.Symbol.ID, posTF); cErr == nil && len(c) > 0 {
+						posCandles = c
+					}
+					riskPositions = append(riskPositions, risk.OpenPosition{
+						Symbol:  p.Symbol,
+						Side:    p.Side,
+						Candles: posCandles,
+					})
 				}
 				rCheck := e.riskMgr.EvaluateOrder(risk.OrderCheckRequest{
 					Symbol:             sym,
@@ -795,6 +948,7 @@ func (e *Engine) evaluateSnapshot(
 					DailyClosedPnL:     bal.DailyClosedPnL,
 					DailyUnrealizedPnL: bal.UnrealizedPnL,
 					OpenPositions:      riskPositions,
+					CandidateCandles:   window,
 					Now:                now,
 				})
 				if !rCheck.Approved {
@@ -854,6 +1008,19 @@ func (e *Engine) evaluateSnapshot(
 				if err != nil {
 					return err
 				}
+				e.notifyAsync(func(nCtx context.Context, n Notifier) error {
+					return n.NotifyTradeOpened(nCtx, notify.TradeOpenedAlert{
+						Symbol:     sym.ExchangePair,
+						Timeframe:  tf,
+						StrategyID: winnerID,
+						Side:       string(dir),
+						Entry:      metaDec.Entry,
+						StopLoss:   metaDec.StopLoss,
+						TakeProfit: metaDec.TakeProfit,
+						ExpectedRR: metaDec.ExpectedRR,
+						ReasonFA:   metaDec.ReasonFA,
+					})
+				})
 				e.logDecision(DecisionLog{
 					Time:       now,
 					Symbol:     sym.ExchangePair,
@@ -1089,6 +1256,18 @@ func (e *Engine) gradePendingPredictions(ctx context.Context, now time.Time) err
 				return closeErr
 			}
 			actualR = trade.PnLR
+			pair := p.ExchangePair
+			e.notifyAsync(func(nCtx context.Context, n Notifier) error {
+				return n.NotifyTradeClosed(nCtx, notify.TradeClosedAlert{
+					Symbol:     pair,
+					Timeframe:  p.Timeframe,
+					StrategyID: p.StrategyID,
+					Side:       p.Direction,
+					Status:     status,
+					PnLR:       trade.PnLR,
+					PnL:        trade.PnL,
+				})
+			})
 		}
 
 		if err := e.store.ResolvePrediction(ctx, p.ID, status, actualR, mfe, mae, resolvedAt); err != nil {
@@ -1292,6 +1471,18 @@ func (e *Engine) ProcessLiveTick(ctx context.Context, ev market.LiveCandleEvent)
 				return closeErr
 			}
 			actualR = trade.PnLR
+			pair := p.ExchangePair
+			e.notifyAsync(func(nCtx context.Context, n Notifier) error {
+				return n.NotifyTradeClosed(nCtx, notify.TradeClosedAlert{
+					Symbol:     pair,
+					Timeframe:  p.Timeframe,
+					StrategyID: p.StrategyID,
+					Side:       p.Direction,
+					Status:     status,
+					PnLR:       trade.PnLR,
+					PnL:        trade.PnL,
+				})
+			})
 		}
 
 		if err := e.store.ResolvePrediction(ctx, p.ID, status, actualR, exc.mfe, exc.mae, tickTime); err != nil {
@@ -1481,6 +1672,16 @@ func (e *Engine) recalculateStrategyStat(ctx context.Context, symbolID int64, ti
 				Action:     "LIFECYCLE",
 				Reason:     fmt.Sprintf("%s -> %s (%s): %s", fromState, toState, regime, lcReason),
 			})
+			if toState == models.LifecycleQuarantined {
+				e.notifyAsync(func(nCtx context.Context, n Notifier) error {
+					return n.NotifyStrategyQuarantined(nCtx, notify.QuarantineAlert{
+						Timeframe:  timeframe,
+						StrategyID: strategyID,
+						Regime:     regime,
+						Reason:     lcReason,
+					})
+				})
+			}
 		}
 	}
 	return nil
