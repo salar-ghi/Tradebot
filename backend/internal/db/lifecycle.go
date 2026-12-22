@@ -181,6 +181,28 @@ func (s *Store) GetEdgeBreakdown(ctx context.Context, symbolID int64, symbolLabe
 	return BuildEdgeBreakdown(symbolLabel, rows), nil
 }
 
+// ListResolvedPredictionsForExport returns all WIN/LOSS predictions in chronological order
+// without the 500-row UI limit so ML Meta-Labeling datasets can grow beyond 500+ trades.
+func (s *Store) ListResolvedPredictionsForExport(ctx context.Context, symbolID int64) ([]models.Prediction, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT
+			p.Id, p.SymbolId, s.ExchangePair, p.Timeframe, p.StrategyId, p.Regime, p.Direction,
+			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON, p.FeaturesJSON,
+			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ExpiresAt, p.ResolvedAt
+		FROM dbo.Predictions p
+		INNER JOIN dbo.Symbols s ON s.Id = p.SymbolId
+		WHERE (@sid = 0 OR p.SymbolId = @sid)
+		  AND p.Status IN ('WIN', 'LOSS')
+		ORDER BY p.CreatedAt ASC, p.Id ASC`,
+		sql.Named("sid", symbolID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanPredictions(rows)
+}
+
 // SessionFromUTCTime classifies a UTC timestamp into ASIA, LONDON, or NY trading sessions.
 // 00:00–07:59 & 22:00–23:59 -> ASIA, 08:00–12:59 -> LONDON, 13:00–21:59 -> NY.
 func SessionFromUTCTime(t time.Time) string {

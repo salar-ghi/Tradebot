@@ -258,6 +258,13 @@ definitions:
       status:
         type: string
     type: object
+  handlers.LifecycleEventsResponse:
+    properties:
+      events:
+        items:
+          $ref: '#/definitions/models.StrategyLifecycleEvent'
+        type: array
+    type: object
   handlers.SearchResponse:
     properties:
       results:
@@ -1497,6 +1504,38 @@ paths:
       summary: Analytics edge breakdown by session, regime, and strategy
       tags:
       - Analytics
+  /api/analytics/export-features.csv:
+    get:
+      description: Exports resolved dbo.Predictions (flattened FeaturesJSON + target
+        label 1 for WIN, 0 for LOSS) as a UTF-8 CSV ready for Meta-Labeling models
+        (e.g. LightGBM).
+      parameters:
+      - description: Optional symbol filter
+        in: query
+        name: symbol
+        type: string
+      produces:
+      - text/csv
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: file
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Export ML feature dataset CSV
+      tags:
+      - Analytics
   /api/analyze:
     get:
       description: Aggregates DataSnapshot (OHLCV, HTF, Order Book, Derivatives, Metrics,
@@ -1632,6 +1671,49 @@ paths:
           schema:
             $ref: '#/definitions/handlers.ErrorResponse'
       summary: Trigger emergency kill-switch
+      tags:
+      - Bot
+  /api/bot/lifecycle-events:
+    get:
+      description: Returns recent lifecycle transitions (PROVISIONAL -> ACTIVE ->
+        QUARANTINED) logged by the scheduler and auto-quarantine rules.
+      parameters:
+      - description: Optional symbol filter
+        in: query
+        name: symbol
+        type: string
+      - description: Optional timeframe filter
+        in: query
+        name: timeframe
+        type: string
+      - description: Optional strategyId filter
+        in: query
+        name: strategyId
+        type: string
+      - description: 'Maximum events to return (default: 50)'
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.LifecycleEventsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: List strategy lifecycle transition events
       tags:
       - Bot
   /api/bot/predictions:

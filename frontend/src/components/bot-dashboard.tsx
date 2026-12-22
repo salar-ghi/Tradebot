@@ -1,7 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertOctagon, Bot, Loader2, Play, RefreshCw, Square } from "lucide-react";
+import {
+  AlertOctagon,
+  BarChart3,
+  Bot,
+  Clock,
+  Download,
+  Loader2,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+} from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,14 +30,19 @@ import {
 } from "@/components/ui/table";
 import {
   botStreamURL,
+  exportFeaturesCSVURL,
   fetchBotPredictions,
   fetchBotStatus,
   fetchBotStrategyStats,
+  fetchEdgeBreakdown,
+  fetchLifecycleEvents,
   startBot,
   stopBot,
   triggerKillSwitch,
   type BotStatus,
+  type EdgeBreakdownResponse,
   type PredictionItem,
+  type StrategyLifecycleEvent,
   type StrategyStatItem,
 } from "@/lib/api";
 
@@ -58,6 +75,66 @@ const REGIME_LABELS: Record<string, string> = {
   HIGH_VOLATILITY: "نوسان شدید",
 };
 
+const SESSION_LABELS: Record<string, string> = {
+  ASIA: "آسیا (ASIA)",
+  LONDON: "لندن (LONDON)",
+  NY: "نیویورک (NY)",
+};
+
+const LIFECYCLE_LABELS: Record<string, string> = {
+  PROVISIONAL: "آزمایشی (Provisional)",
+  ACTIVE: "فعال (Active)",
+  QUARANTINED: "قرنطینه (Quarantined)",
+};
+
+function formatLifecycleReasonFA(ev: StrategyLifecycleEvent): string {
+  const r = ev.reason ?? "";
+  if (r.includes("exceeded validated MonteCarloP95Drawdown")) {
+    return `قرنطینه خودکار: افت سرمایه زنده (${fmtNum(ev.drawdownPct, 2)}%) از سقف مجاز مونت‌کارلو P95 (${fmtNum(ev.mcP95DdPct, 2)}%) فراتر رفت.`;
+  }
+  if (r.includes("ExpectancyR") && r.includes("< 0.00R")) {
+    return `قرنطینه خودکار: امید ریاضی غلتان در ${ev.sampleSize.toLocaleString("fa-IR")} معامله اخیر (${ev.expectancyR >= 0 ? "+" : ""}${fmtNum(ev.expectancyR, 2)}R) منفی شد.`;
+  }
+  if (r.includes("failed Walk-Forward statistical validation gate")) {
+    return "قرنطینه خودکار: استراتژی در آزمون مجدد آماری Walk-Forward تایید نشد.";
+  }
+  if (r.includes("promoted ACTIVE")) {
+    return `ارتقا به فعال: ${ev.sampleSize.toLocaleString("fa-IR")} نمونه زنده با امید ریاضی ${ev.expectancyR >= 0 ? "+" : ""}${fmtNum(ev.expectancyR, 2)}R و افت سرمایه کنترل‌شده (${fmtNum(ev.drawdownPct, 2)}% در برابر MC P95 ${fmtNum(ev.mcP95DdPct, 2)}%).`;
+  }
+  if (r.includes("starting PROVISIONAL")) {
+    return "شروع فاز آزمایشی (Provisional): استراتژی تایید شد و در انتظار جمع‌آوری ۱۰ معامله واقعی/آزمایشی است.";
+  }
+  if (r.startsWith("PROVISIONAL:")) {
+    return `فاز آزمایشی: ${ev.sampleSize.toLocaleString("fa-IR")} نمونه از ۱۰ معامله مورد نیاز ثبت شده است.`;
+  }
+  return r || "تغییر وضعیت چرخه حیات استراتژی ثبت شد.";
+}
+
+function lifecycleBadge(state: string) {
+  if (state === "ACTIVE") {
+    return (
+      <Badge variant="success" className="gap-1">
+        <ShieldCheck className="h-3 w-3" />
+        {LIFECYCLE_LABELS.ACTIVE}
+      </Badge>
+    );
+  }
+  if (state === "QUARANTINED") {
+    return (
+      <Badge className="gap-1 border-red-200 bg-red-100 text-red-800">
+        <ShieldAlert className="h-3 w-3" />
+        {LIFECYCLE_LABELS.QUARANTINED}
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="outline" className="gap-1 border-amber-300 bg-amber-50 text-amber-900">
+      <Clock className="h-3 w-3" />
+      {LIFECYCLE_LABELS[state] ?? state}
+    </Badge>
+  );
+}
+
 function fmtNum(v: number, digits = 2): string {
   return v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
@@ -70,22 +147,31 @@ export function BotDashboard() {
   const [status, setStatus] = useState<BotStatus | null>(null);
   const [predictions, setPredictions] = useState<PredictionItem[]>([]);
   const [stats, setStats] = useState<StrategyStatItem[]>([]);
+  const [edge, setEdge] = useState<EdgeBreakdownResponse | null>(null);
+  const [edgeSymbol, setEdgeSymbol] = useState("");
+  const [appliedEdgeSymbol, setAppliedEdgeSymbol] = useState("");
+  const [lifecycleEvents, setLifecycleEvents] = useState<StrategyLifecycleEvent[]>([]);
   const [symbolsInput, setSymbolsInput] = useState("SOLUSDT, BTCUSDT, ETHUSDT, GC=F, EURUSD=X");
   const [timeframesInput, setTimeframesInput] = useState("15m, 1h");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const appliedEdgeSymbolRef = useRef("");
+  appliedEdgeSymbolRef.current = appliedEdgeSymbol;
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (overrideEdgeSymbol?: string) => {
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
+    const symFilter = overrideEdgeSymbol !== undefined ? overrideEdgeSymbol : appliedEdgeSymbolRef.current;
 
     try {
-      const [st, predsRes, statsRes] = await Promise.all([
+      const [st, predsRes, statsRes, edgeRes, lifecycleRes] = await Promise.all([
         fetchBotStatus(controller.signal),
         fetchBotPredictions(80, undefined, undefined, undefined, controller.signal),
         fetchBotStrategyStats(controller.signal),
+        fetchEdgeBreakdown(symFilter, controller.signal).catch(() => null),
+        fetchLifecycleEvents(30, symFilter, undefined, undefined, controller.signal).catch(() => null),
       ]);
       if (controller.signal.aborted || loadAbortRef.current !== controller) {
         return;
@@ -93,6 +179,12 @@ export function BotDashboard() {
       setStatus(st);
       setPredictions(predsRes.predictions ?? []);
       setStats(statsRes.stats ?? []);
+      if (edgeRes !== null) {
+        setEdge(edgeRes);
+      }
+      if (lifecycleRes !== null) {
+        setLifecycleEvents(lifecycleRes.events ?? []);
+      }
       setError(null);
     } catch (err) {
       if (
@@ -592,6 +684,211 @@ export function BotDashboard() {
               </TableBody>
             </Table>
           )}
+        </CardContent>
+      </Card>
+
+      {/* Edge Analytics & ML Dataset Export */}
+      <Card>
+        <CardHeader className="border-b border-slate-100 pb-4">
+          <div className="flex flex-col justify-between gap-3 md:flex-row md:items-center">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="h-5 w-5 text-emerald-700" />
+              <div>
+                <CardTitle className="text-base font-semibold text-slate-900">
+                  تحلیل لبه آماری (Edge Analytics)
+                </CardTitle>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  تفکیک امید ریاضی (R) و نرخ برد بر اساس سشن معاملاتی و رژیم بازار از معاملات واقعی و پیش‌بینی‌های ارزیابی‌شده
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const next = edgeSymbol.trim();
+                  setAppliedEdgeSymbol(next);
+                  void loadAll(next);
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <Input
+                  dir="auto"
+                  value={edgeSymbol}
+                  onChange={(e) => setEdgeSymbol(e.target.value)}
+                  placeholder="فیلتر نماد (خالی = همه)"
+                  className="h-9 w-44 text-xs"
+                />
+                <Button type="submit" size="sm" variant="outline">
+                  اعمال
+                </Button>
+              </form>
+
+              <Button asChild size="sm" variant="default" className="gap-1.5">
+                <a href={exportFeaturesCSVURL(appliedEdgeSymbol)} download="tradebot-features.csv">
+                  <Download className="h-4 w-4" />
+                  خروجی دیتاست ML (CSV)
+                </a>
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+
+        <CardContent className="flex flex-col gap-5 p-4 sm:p-5">
+          {!edge || edge.totalSamples === 0 ? (
+            <p className="text-sm text-slate-500">
+              هنوز معامله یا پیش‌بینی پایان‌یافته‌ای برای محاسبه تحلیل لبه آماری ثبت نشده است. با ثبت سیگنال‌ها، این جدول‌ها به‌صورت زنده تکمیل می‌شوند.
+            </p>
+          ) : (
+            <div className="grid gap-4 lg:grid-cols-2">
+              <div className="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5">
+                <h4 className="mb-2 text-sm font-semibold text-slate-900">
+                  برآیند به تفکیک سشن معاملاتی (آسیا / لندن / نیویورک)
+                </h4>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>سشن</TableHead>
+                      <TableHead>نمونه</TableHead>
+                      <TableHead>نرخ برد</TableHead>
+                      <TableHead>امید ریاضی (R)</TableHead>
+                      <TableHead>ضریب سودآوری</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(edge.bySession ?? []).map((b) => (
+                      <TableRow key={b.key}>
+                        <TableCell className="font-medium text-slate-900">
+                          {SESSION_LABELS[b.key] ?? b.key}
+                        </TableCell>
+                        <TableCell>{b.sampleSize.toLocaleString("fa-IR")}</TableCell>
+                        <TableCell dir="ltr" className="text-right font-mono text-xs">
+                          {fmtNum(b.winRate * 100, 1)}%
+                        </TableCell>
+                        <TableCell
+                          dir="ltr"
+                          className={`text-right font-mono text-xs font-semibold ${
+                            b.expectancyR >= 0.15
+                              ? "text-emerald-700"
+                              : b.expectancyR < 0
+                                ? "text-red-600"
+                                : "text-slate-800"
+                          }`}
+                        >
+                          {b.expectancyR >= 0 ? "+" : ""}
+                          {fmtNum(b.expectancyR, 3)}R
+                        </TableCell>
+                        <TableCell dir="ltr" className="text-right font-mono text-xs">
+                          {fmtNum(b.profitFactor, 2)}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+
+              <div className="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5">
+                <h4 className="mb-2 text-sm font-semibold text-slate-900">
+                  برآیند به تفکیک رژیم بازار
+                </h4>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>رژیم بازار</TableHead>
+                      <TableHead>نمونه</TableHead>
+                      <TableHead>نرخ برد</TableHead>
+                      <TableHead>امید ریاضی (R)</TableHead>
+                      <TableHead>ضریب سودآوری</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(edge.byRegime ?? []).map((b) => (
+                      <TableRow key={b.key}>
+                        <TableCell className="font-medium text-slate-900">
+                          {REGIME_LABELS[b.key] ?? b.key}
+                        </TableCell>
+                        <TableCell>{b.sampleSize.toLocaleString("fa-IR")}</TableCell>
+                        <TableCell dir="ltr" className="text-right font-mono text-xs">
+                          {fmtNum(b.winRate * 100, 1)}%
+                        </TableCell>
+                        <TableCell
+                          dir="ltr"
+                          className={`text-right font-mono text-xs font-semibold ${
+                            b.expectancyR >= 0.15
+                              ? "text-emerald-700"
+                              : b.expectancyR < 0
+                                ? "text-red-600"
+                                : "text-slate-800"
+                          }`}
+                        >
+                          {b.expectancyR >= 0 ? "+" : ""}
+                          {fmtNum(b.expectancyR, 3)}R
+                        </TableCell>
+                        <TableCell dir="ltr" className="text-right font-mono text-xs">
+                          {fmtNum(b.profitFactor, 2)}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          )}
+
+          {/* Strategy Lifecycle Feed */}
+          <div className="rounded-xl border border-slate-200/80 bg-white p-3.5">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-slate-900">
+                چرخه حیات استراتژی‌ها (PROVISIONAL / ACTIVE / QUARANTINED)
+              </h4>
+              <Badge variant="outline" className="font-mono text-[11px]">
+                {lifecycleEvents.length} رویداد
+              </Badge>
+            </div>
+            {lifecycleEvents.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                هنوز گذار چرخه حیاتی ثبت نشده است. با اجرای زمان‌بند هفتگی یا بروزرسانی آمار زنده، تغییر وضعیت استراتژی‌ها اینجا نمایش داده می‌شود.
+              </p>
+            ) : (
+              <ul className="max-h-64 space-y-2 overflow-y-auto pe-1 text-xs">
+                {lifecycleEvents.map((ev) => (
+                  <li
+                    key={ev.id}
+                    className="flex flex-col gap-1.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-slate-900">
+                          {STRATEGY_LABELS[ev.strategyId] ?? ev.strategyId}
+                        </span>
+                        <span dir="ltr" className="font-mono text-[11px] text-slate-500">
+                          {ev.exchangePair || ev.symbolId} · {ev.timeframe}
+                        </span>
+                        {ev.regime && (
+                          <Badge variant="secondary" className="text-[10px]">
+                            {REGIME_LABELS[ev.regime] ?? ev.regime}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-slate-700">{formatLifecycleReasonFA(ev)}</p>
+                    </div>
+                    <div className="flex shrink-0 flex-col items-start gap-1 sm:items-end">
+                      <div className="flex items-center gap-1.5">
+                        <span dir="ltr" className="font-mono text-[10px] text-slate-400">
+                          {ev.fromState} →
+                        </span>
+                        {lifecycleBadge(ev.toState)}
+                      </div>
+                      <span dir="ltr" className="font-mono text-[10px] text-slate-500">
+                        {new Date(ev.createdAt).toISOString().slice(0, 16).replace("T", " ")} UTC
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </CardContent>
       </Card>
 

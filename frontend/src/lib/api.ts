@@ -701,3 +701,77 @@ export function fetchMetaDecision(symbol: string, timeframe = "1h", signal?: Abo
   const params = new URLSearchParams({ symbol, timeframe });
   return getJSON<ConsensusDecision>(`/api/meta/decision?${params.toString()}`, signal);
 }
+
+export type EdgeBucket = {
+  key: string;
+  sampleSize: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  avgWinR: number;
+  avgLossR: number;
+  expectancyR: number;
+  totalPnlR: number;
+  totalPnl: number;
+  profitFactor: number;
+};
+
+export type EdgeBreakdownResponse = {
+  symbol?: string;
+  totalSamples: number;
+  overall: EdgeBucket;
+  bySession: EdgeBucket[];
+  byRegime: EdgeBucket[];
+  byStrategy: EdgeBucket[];
+};
+
+export type StrategyLifecycleEvent = {
+  id: number;
+  symbolId: number;
+  exchangePair?: string;
+  timeframe: string;
+  strategyId: string;
+  regime: string;
+  fromState: string;
+  toState: "PROVISIONAL" | "ACTIVE" | "QUARANTINED" | string;
+  reason: string;
+  expectancyR: number;
+  drawdownPct: number;
+  mcP95DdPct: number;
+  sampleSize: number;
+  createdAt: string;
+};
+
+export function fetchEdgeBreakdown(symbol?: string, signal?: AbortSignal) {
+  const qs = new URLSearchParams();
+  if (symbol && symbol.trim()) qs.set("symbol", symbol.trim());
+  const suffix = qs.toString();
+  return getJSON<EdgeBreakdownResponse>(
+    `/api/analytics/edge-breakdown${suffix ? `?${suffix}` : ""}`,
+    signal
+  );
+}
+
+export function fetchLifecycleEvents(
+  limit = 40,
+  symbol?: string,
+  timeframe?: string,
+  strategyId?: string,
+  signal?: AbortSignal
+) {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (symbol && symbol.trim()) qs.set("symbol", symbol.trim());
+  if (timeframe && timeframe.trim()) qs.set("timeframe", timeframe.trim());
+  if (strategyId && strategyId.trim()) qs.set("strategyId", strategyId.trim());
+  return getJSON<{ events: StrategyLifecycleEvent[] }>(
+    `/api/bot/lifecycle-events?${qs.toString()}`,
+    signal
+  );
+}
+
+export function exportFeaturesCSVURL(symbol?: string): string {
+  const qs = new URLSearchParams();
+  if (symbol && symbol.trim()) qs.set("symbol", symbol.trim());
+  const suffix = qs.toString();
+  return `${API_BASE}/api/analytics/export-features.csv${suffix ? `?${suffix}` : ""}`;
+}

@@ -54,6 +54,52 @@
                 }
             }
         },
+        "/api/analytics/export-features.csv": {
+            "get": {
+                "description": "Exports resolved dbo.Predictions (flattened FeaturesJSON + target label 1 for WIN, 0 for LOSS) as a UTF-8 CSV ready for Meta-Labeling models (e.g. LightGBM).",
+                "produces": [
+                    "text/csv"
+                ],
+                "tags": [
+                    "Analytics"
+                ],
+                "summary": "Export ML feature dataset CSV",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Optional symbol filter",
+                        "name": "symbol",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "file"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/analyze": {
             "get": {
                 "description": "Aggregates DataSnapshot (OHLCV, HTF, Order Book, Derivatives, Metrics, Macro Calendar), Price Action, Market Regime, and evaluates all 10 pluggable strategies grouped by category.",
@@ -238,6 +284,70 @@
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/engine.KillSwitchResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/bot/lifecycle-events": {
+            "get": {
+                "description": "Returns recent lifecycle transitions (PROVISIONAL -\u003e ACTIVE -\u003e QUARANTINED) logged by the scheduler and auto-quarantine rules.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Bot"
+                ],
+                "summary": "List strategy lifecycle transition events",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Optional symbol filter",
+                        "name": "symbol",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Optional timeframe filter",
+                        "name": "timeframe",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Optional strategyId filter",
+                        "name": "strategyId",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Maximum events to return (default: 50)",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.LifecycleEventsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
                         }
                     },
                     "500": {
@@ -1435,6 +1545,17 @@
             "properties": {
                 "status": {
                     "type": "string"
+                }
+            }
+        },
+        "handlers.LifecycleEventsResponse": {
+            "type": "object",
+            "properties": {
+                "events": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.StrategyLifecycleEvent"
+                    }
                 }
             }
         },

@@ -130,7 +130,9 @@ func main() {
 		r.Post("/api/bot/kill-switch", api.BotKillSwitch)
 		r.Get("/api/bot/predictions", api.BotPredictions)
 		r.Get("/api/bot/strategy-stats", api.BotStrategyStats)
+		r.Get("/api/bot/lifecycle-events", api.BotLifecycleEvents)
 		r.Get("/api/analytics/edge-breakdown", api.EdgeBreakdown)
+		r.Get("/api/analytics/export-features.csv", api.ExportFeaturesCSV)
 	})
 
 	srv := &http.Server{
