@@ -64,6 +64,8 @@ func main() {
 	botEngine := engine.NewEngine(store, historySvc, paperBroker, risk.NewManager(risk.DefaultConfig()))
 	botEngine.SetDataService(dataSvc)
 	botEngine.AttachStreamHub(streamHub)
+	lifecycleScheduler := engine.NewLifecycleScheduler(botEngine, store, store, historySvc, validatorSvc, engine.DefaultRevalidationInterval)
+	lifecycleScheduler.Start()
 
 	api := handlers.NewAPI(historySvc)
 	api.SetBot(botEngine)
@@ -71,6 +73,8 @@ func main() {
 	api.SetDataService(dataSvc)
 	api.SetValidator(validatorSvc)
 	api.SetMetaSelector(meta.NewSelector(store))
+	api.SetAnalyticsStore(store)
+	api.SetScheduler(lifecycleScheduler)
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -88,6 +92,7 @@ func main() {
 	// Long-lived SSE endpoints and interactive Swagger UI.
 	r.Get("/api/stream", api.Stream)
 	r.Get("/api/bot/stream", api.BotStream)
+	r.With(middleware.Timeout(10*time.Minute)).Post("/api/bot/revalidate-all", api.BotRevalidateAll)
 	r.Get("/swagger", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/swagger/index.html", http.StatusMovedPermanently)
 	})
@@ -114,6 +119,7 @@ func main() {
 		r.Post("/api/bot/kill-switch", api.BotKillSwitch)
 		r.Get("/api/bot/predictions", api.BotPredictions)
 		r.Get("/api/bot/strategy-stats", api.BotStrategyStats)
+		r.Get("/api/analytics/edge-breakdown", api.EdgeBreakdown)
 	})
 
 	srv := &http.Server{
@@ -133,6 +139,7 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
 
+	lifecycleScheduler.Stop()
 	_, _ = botEngine.Stop()
 	streamHub.Close()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)

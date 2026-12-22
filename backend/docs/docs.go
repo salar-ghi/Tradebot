@@ -15,6 +15,52 @@ const docTemplate = `{
     "host": "{{.Host}}",
     "basePath": "{{.BasePath}}",
     "paths": {
+        "/api/analytics/edge-breakdown": {
+            "get": {
+                "description": "Queries resolved dbo.Predictions joined with closed dbo.Trades and groups win rate and ExpectancyR by UTC session (ASIA/LONDON/NY), market regime, and strategyId.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Analytics"
+                ],
+                "summary": "Analytics edge breakdown by session, regime, and strategy",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Optional symbol filter (e.g. SOLUSDT, GC=F)",
+                        "name": "symbol",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/models.EdgeBreakdownResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/analyze": {
             "get": {
                 "description": "Aggregates DataSnapshot (OHLCV, HTF, Order Book, Derivatives, Metrics, Macro Calendar), Price Action, Market Regime, and evaluates all 10 pluggable strategies grouped by category.",
@@ -269,6 +315,38 @@ const docTemplate = `{
                         "description": "Bad Request",
                         "schema": {
                             "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/bot/revalidate-all": {
+            "post": {
+                "description": "Triggers the autonomous lifecycle scheduler on demand: refreshes cached candles for watched symbols, runs Walk-Forward validation across all 16 strategies, applies auto-quarantine rules, and logs lifecycle transitions to dbo.StrategyLifecycleEvents.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Bot"
+                ],
+                "summary": "Refresh candles and revalidate all strategies",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/engine.RevalidateAllResponse"
                         }
                     },
                     "500": {
@@ -1160,6 +1238,38 @@ const docTemplate = `{
                 }
             }
         },
+        "engine.RevalidateAllResponse": {
+            "type": "object",
+            "properties": {
+                "approvedCount": {
+                    "type": "integer"
+                },
+                "errors": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "finishedAt": {
+                    "type": "string"
+                },
+                "startedAt": {
+                    "type": "string"
+                },
+                "symbolsRefreshed": {
+                    "type": "integer"
+                },
+                "transitions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.StrategyLifecycleEvent"
+                    }
+                },
+                "validationsRun": {
+                    "type": "integer"
+                }
+            }
+        },
         "engine.StartOptions": {
             "type": "object",
             "properties": {
@@ -1571,6 +1681,9 @@ const docTemplate = `{
                 "expectedRR": {
                     "type": "number"
                 },
+                "livePaperRequired": {
+                    "type": "boolean"
+                },
                 "monteCarloP95Drawdown": {
                     "type": "number"
                 },
@@ -1585,6 +1698,9 @@ const docTemplate = `{
                 },
                 "oosSharpe": {
                     "type": "number"
+                },
+                "provisional": {
+                    "type": "boolean"
                 },
                 "rawConfidence": {
                     "type": "number"
@@ -1823,6 +1939,76 @@ const docTemplate = `{
                 }
             }
         },
+        "models.EdgeBreakdownResponse": {
+            "type": "object",
+            "properties": {
+                "byRegime": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.EdgeBucket"
+                    }
+                },
+                "bySession": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.EdgeBucket"
+                    }
+                },
+                "byStrategy": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.EdgeBucket"
+                    }
+                },
+                "overall": {
+                    "$ref": "#/definitions/models.EdgeBucket"
+                },
+                "symbol": {
+                    "type": "string"
+                },
+                "totalSamples": {
+                    "type": "integer"
+                }
+            }
+        },
+        "models.EdgeBucket": {
+            "type": "object",
+            "properties": {
+                "avgLossR": {
+                    "type": "number"
+                },
+                "avgWinR": {
+                    "type": "number"
+                },
+                "expectancyR": {
+                    "type": "number"
+                },
+                "key": {
+                    "type": "string"
+                },
+                "losses": {
+                    "type": "integer"
+                },
+                "profitFactor": {
+                    "type": "number"
+                },
+                "sampleSize": {
+                    "type": "integer"
+                },
+                "totalPnl": {
+                    "type": "number"
+                },
+                "totalPnlR": {
+                    "type": "number"
+                },
+                "winRate": {
+                    "type": "number"
+                },
+                "wins": {
+                    "type": "integer"
+                }
+            }
+        },
         "models.HistoryResponse": {
             "type": "object",
             "properties": {
@@ -1878,6 +2064,9 @@ const docTemplate = `{
                 "expiresAt": {
                     "type": "string"
                 },
+                "featuresJson": {
+                    "type": "string"
+                },
                 "id": {
                     "type": "integer"
                 },
@@ -1930,6 +2119,53 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "queryName": {
+                    "type": "string"
+                }
+            }
+        },
+        "models.StrategyLifecycleEvent": {
+            "type": "object",
+            "properties": {
+                "createdAt": {
+                    "type": "string"
+                },
+                "drawdownPct": {
+                    "type": "number"
+                },
+                "exchangePair": {
+                    "type": "string"
+                },
+                "expectancyR": {
+                    "type": "number"
+                },
+                "fromState": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "mcP95DdPct": {
+                    "type": "number"
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "regime": {
+                    "type": "string"
+                },
+                "sampleSize": {
+                    "type": "integer"
+                },
+                "strategyId": {
+                    "type": "string"
+                },
+                "symbolId": {
+                    "type": "integer"
+                },
+                "timeframe": {
+                    "type": "string"
+                },
+                "toState": {
                     "type": "string"
                 }
             }
@@ -2829,6 +3065,9 @@ const docTemplate = `{
                 "explainFa": {
                     "$ref": "#/definitions/validation.ExplainFA"
                 },
+                "explanationFa": {
+                    "type": "string"
+                },
                 "folds": {
                     "type": "array",
                     "items": {
@@ -2853,8 +3092,14 @@ const docTemplate = `{
                 "rejectionReasonFa": {
                     "type": "string"
                 },
+                "requiresLiveTelemetry": {
+                    "type": "boolean"
+                },
                 "runId": {
                     "type": "integer"
+                },
+                "status": {
+                    "$ref": "#/definitions/validation.ValidationStatus"
                 },
                 "strategyId": {
                     "type": "string"
@@ -2937,6 +3182,19 @@ const docTemplate = `{
                     "type": "string"
                 }
             }
+        },
+        "validation.ValidationStatus": {
+            "type": "string",
+            "enum": [
+                "APPROVED",
+                "REJECTED",
+                "LIVE_PAPER_REQUIRED"
+            ],
+            "x-enum-varnames": [
+                "StatusApproved",
+                "StatusRejected",
+                "StatusLivePaperRequired"
+            ]
         },
         "validation.WindowMetrics": {
             "type": "object",

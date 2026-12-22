@@ -26,6 +26,8 @@ type API struct {
 	data      data.DataService
 	validator *validation.Service
 	meta      *meta.Selector
+	analytics AnalyticsStore
+	scheduler LifecycleSchedulerRunner
 }
 
 type ErrorResponse struct {
@@ -74,6 +76,14 @@ func (a *API) SetValidator(v *validation.Service) {
 
 func (a *API) SetMetaSelector(m *meta.Selector) {
 	a.meta = m
+}
+
+func (a *API) SetAnalyticsStore(s AnalyticsStore) {
+	a.analytics = s
+}
+
+func (a *API) SetScheduler(s LifecycleSchedulerRunner) {
+	a.scheduler = s
 }
 
 // Health godoc

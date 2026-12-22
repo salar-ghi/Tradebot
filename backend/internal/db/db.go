@@ -89,6 +89,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			ExpectedRR FLOAT NOT NULL,
 			Confidence FLOAT NOT NULL,
 			ReasonJSON NVARCHAR(MAX) NOT NULL,
+			FeaturesJSON NVARCHAR(MAX) NOT NULL CONSTRAINT DF_Predictions_FeaturesJSON DEFAULT '{}',
 			Status NVARCHAR(20) NOT NULL CONSTRAINT DF_Predictions_Status DEFAULT 'PENDING',
 			ActualR FLOAT NULL,
 			MFE FLOAT NULL,
@@ -101,6 +102,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		`IF EXISTS (SELECT 1 FROM sys.tables WHERE name = 'Predictions' AND schema_id = SCHEMA_ID('dbo'))
 		   AND NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Predictions') AND name = 'ExpiresAt')
 		ALTER TABLE dbo.Predictions ADD ExpiresAt DATETIME2 NULL;`,
+		`IF EXISTS (SELECT 1 FROM sys.tables WHERE name = 'Predictions' AND schema_id = SCHEMA_ID('dbo'))
+		   AND NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Predictions') AND name = 'FeaturesJSON')
+		ALTER TABLE dbo.Predictions ADD FeaturesJSON NVARCHAR(MAX) NOT NULL CONSTRAINT DF_Predictions_FeaturesJSON DEFAULT '{}';`,
 		`IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Predictions_Symbol_TF_Strategy' AND object_id = OBJECT_ID('dbo.Predictions'))
 		CREATE INDEX IX_Predictions_Symbol_TF_Strategy ON dbo.Predictions (SymbolId, Timeframe, StrategyId, CreatedAt);`,
 		`IF OBJECT_ID('dbo.Trades', 'U') IS NULL
@@ -204,6 +208,25 @@ func (s *Store) Migrate(ctx context.Context) error {
 			CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_ValidationRuns_CreatedAt DEFAULT SYSUTCDATETIME(),
 			CONSTRAINT FK_ValidationRuns_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id)
 		);`,
+		`IF OBJECT_ID('dbo.StrategyLifecycleEvents', 'U') IS NULL
+		CREATE TABLE dbo.StrategyLifecycleEvents (
+			Id BIGINT IDENTITY(1,1) PRIMARY KEY,
+			SymbolId BIGINT NOT NULL,
+			Timeframe NVARCHAR(10) NOT NULL,
+			StrategyId NVARCHAR(60) NOT NULL,
+			Regime NVARCHAR(30) NOT NULL CONSTRAINT DF_Lifecycle_Regime DEFAULT '',
+			FromState NVARCHAR(20) NOT NULL,
+			ToState NVARCHAR(20) NOT NULL,
+			Reason NVARCHAR(MAX) NOT NULL,
+			ExpectancyR FLOAT NOT NULL,
+			DrawdownPct FLOAT NOT NULL,
+			MCP95DDPct FLOAT NOT NULL,
+			SampleSize INT NOT NULL,
+			CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_Lifecycle_CreatedAt DEFAULT SYSUTCDATETIME(),
+			CONSTRAINT FK_Lifecycle_Symbols FOREIGN KEY (SymbolId) REFERENCES dbo.Symbols(Id)
+		);`,
+		`IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_StrategyLifecycleEvents_Key' AND object_id = OBJECT_ID('dbo.StrategyLifecycleEvents'))
+		CREATE INDEX IX_StrategyLifecycleEvents_Key ON dbo.StrategyLifecycleEvents (SymbolId, Timeframe, StrategyId, CreatedAt DESC);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
@@ -485,6 +508,10 @@ func (s *Store) InsertPrediction(ctx context.Context, p models.Prediction) (mode
 	if status == "" {
 		status = "PENDING"
 	}
+	featuresJSON := p.FeaturesJSON
+	if featuresJSON == "" {
+		featuresJSON = "{}"
+	}
 	var expAt sql.NullTime
 	if p.ExpiresAt != nil {
 		expAt = sql.NullTime{Time: p.ExpiresAt.UTC(), Valid: true}
@@ -493,13 +520,13 @@ func (s *Store) InsertPrediction(ctx context.Context, p models.Prediction) (mode
 		INSERT INTO dbo.Predictions (
 			SymbolId, Timeframe, StrategyId, Regime, Direction,
 			EntryPrice, StopLoss, TakeProfit, ExpectedRR, Confidence,
-			ReasonJSON, Status, ActualR, MFE, MAE, ExpiresAt, ResolvedAt
+			ReasonJSON, FeaturesJSON, Status, ActualR, MFE, MAE, ExpiresAt, ResolvedAt
 		)
 		OUTPUT inserted.Id, inserted.CreatedAt
 		VALUES (
 			@sid, @tf, @strat, @reg, @dir,
 			@entry, @sl, @tp, @rr, @conf,
-			@reason, @status, @actualR, @mfe, @mae, @expiresAt, @resolvedAt
+			@reason, @features, @status, @actualR, @mfe, @mae, @expiresAt, @resolvedAt
 		);`,
 		sql.Named("sid", p.SymbolID),
 		sql.Named("tf", p.Timeframe),
@@ -512,6 +539,7 @@ func (s *Store) InsertPrediction(ctx context.Context, p models.Prediction) (mode
 		sql.Named("rr", p.ExpectedRR),
 		sql.Named("conf", p.Confidence),
 		sql.Named("reason", p.ReasonJSON),
+		sql.Named("features", featuresJSON),
 		sql.Named("status", status),
 		sql.Named("actualR", p.ActualR),
 		sql.Named("mfe", p.MFE),
@@ -523,6 +551,7 @@ func (s *Store) InsertPrediction(ctx context.Context, p models.Prediction) (mode
 		return models.Prediction{}, err
 	}
 	p.Status = status
+	p.FeaturesJSON = featuresJSON
 	return p, nil
 }
 
@@ -760,7 +789,7 @@ func (s *Store) ListPredictions(ctx context.Context, symbolID int64, timeframe, 
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT TOP (@lim)
 			p.Id, p.SymbolId, s.ExchangePair, p.Timeframe, p.StrategyId, p.Regime, p.Direction,
-			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON,
+			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON, p.FeaturesJSON,
 			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ExpiresAt, p.ResolvedAt
 		FROM dbo.Predictions p
 		INNER JOIN dbo.Symbols s ON s.Id = p.SymbolId
@@ -789,7 +818,7 @@ func (s *Store) ListResolvedPredictionsWindow(ctx context.Context, symbolID int6
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT TOP (@lim)
 			p.Id, p.SymbolId, s.ExchangePair, p.Timeframe, p.StrategyId, p.Regime, p.Direction,
-			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON,
+			p.EntryPrice, p.StopLoss, p.TakeProfit, p.ExpectedRR, p.Confidence, p.ReasonJSON, p.FeaturesJSON,
 			p.Status, p.ActualR, p.MFE, p.MAE, p.CreatedAt, p.ExpiresAt, p.ResolvedAt
 		FROM dbo.Predictions p
 		INNER JOIN dbo.Symbols s ON s.Id = p.SymbolId
@@ -820,7 +849,7 @@ func scanPredictions(rows *sql.Rows) ([]models.Prediction, error) {
 		var expiresAt, resolvedAt sql.NullTime
 		if err := rows.Scan(
 			&p.ID, &p.SymbolID, &p.ExchangePair, &p.Timeframe, &p.StrategyID, &p.Regime, &p.Direction,
-			&p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.ExpectedRR, &p.Confidence, &p.ReasonJSON,
+			&p.EntryPrice, &p.StopLoss, &p.TakeProfit, &p.ExpectedRR, &p.Confidence, &p.ReasonJSON, &p.FeaturesJSON,
 			&p.Status, &actualR, &mfe, &mae, &p.CreatedAt, &expiresAt, &resolvedAt,
 		); err != nil {
 			return nil, err

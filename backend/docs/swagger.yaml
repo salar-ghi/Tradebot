@@ -123,6 +123,27 @@ definitions:
       prediction:
         $ref: '#/definitions/models.Prediction'
     type: object
+  engine.RevalidateAllResponse:
+    properties:
+      approvedCount:
+        type: integer
+      errors:
+        items:
+          type: string
+        type: array
+      finishedAt:
+        type: string
+      startedAt:
+        type: string
+      symbolsRefreshed:
+        type: integer
+      transitions:
+        items:
+          $ref: '#/definitions/models.StrategyLifecycleEvent'
+        type: array
+      validationsRun:
+        type: integer
+    type: object
   engine.StartOptions:
     properties:
       pollIntervalSec:
@@ -394,6 +415,8 @@ definitions:
         type: number
       expectedRR:
         type: number
+      livePaperRequired:
+        type: boolean
       monteCarloP95Drawdown:
         type: number
       name:
@@ -404,6 +427,8 @@ definitions:
         type: number
       oosSharpe:
         type: number
+      provisional:
+        type: boolean
       rawConfidence:
         type: number
       reasonFa:
@@ -562,6 +587,52 @@ definitions:
       title:
         type: string
     type: object
+  models.EdgeBreakdownResponse:
+    properties:
+      byRegime:
+        items:
+          $ref: '#/definitions/models.EdgeBucket'
+        type: array
+      bySession:
+        items:
+          $ref: '#/definitions/models.EdgeBucket'
+        type: array
+      byStrategy:
+        items:
+          $ref: '#/definitions/models.EdgeBucket'
+        type: array
+      overall:
+        $ref: '#/definitions/models.EdgeBucket'
+      symbol:
+        type: string
+      totalSamples:
+        type: integer
+    type: object
+  models.EdgeBucket:
+    properties:
+      avgLossR:
+        type: number
+      avgWinR:
+        type: number
+      expectancyR:
+        type: number
+      key:
+        type: string
+      losses:
+        type: integer
+      profitFactor:
+        type: number
+      sampleSize:
+        type: integer
+      totalPnl:
+        type: number
+      totalPnlR:
+        type: number
+      winRate:
+        type: number
+      wins:
+        type: integer
+    type: object
   models.HistoryResponse:
     properties:
       candleCount:
@@ -599,6 +670,8 @@ definitions:
         type: number
       expiresAt:
         type: string
+      featuresJson:
+        type: string
       id:
         type: integer
       mae:
@@ -634,6 +707,37 @@ definitions:
       exchangePair:
         type: string
       queryName:
+        type: string
+    type: object
+  models.StrategyLifecycleEvent:
+    properties:
+      createdAt:
+        type: string
+      drawdownPct:
+        type: number
+      exchangePair:
+        type: string
+      expectancyR:
+        type: number
+      fromState:
+        type: string
+      id:
+        type: integer
+      mcP95DdPct:
+        type: number
+      reason:
+        type: string
+      regime:
+        type: string
+      sampleSize:
+        type: integer
+      strategyId:
+        type: string
+      symbolId:
+        type: integer
+      timeframe:
+        type: string
+      toState:
         type: string
     type: object
   models.StrategyStat:
@@ -1234,6 +1338,8 @@ definitions:
         type: string
       explainFa:
         $ref: '#/definitions/validation.ExplainFA'
+      explanationFa:
+        type: string
       folds:
         items:
           $ref: '#/definitions/validation.FoldResult'
@@ -1250,8 +1356,12 @@ definitions:
         $ref: '#/definitions/validation.WindowMetrics'
       rejectionReasonFa:
         type: string
+      requiresLiveTelemetry:
+        type: boolean
       runId:
         type: integer
+      status:
+        $ref: '#/definitions/validation.ValidationStatus'
       strategyId:
         type: string
       strategyName:
@@ -1306,6 +1416,16 @@ definitions:
       timeframe:
         type: string
     type: object
+  validation.ValidationStatus:
+    enum:
+    - APPROVED
+    - REJECTED
+    - LIVE_PAPER_REQUIRED
+    type: string
+    x-enum-varnames:
+    - StatusApproved
+    - StatusRejected
+    - StatusLivePaperRequired
   validation.WindowMetrics:
     properties:
       avgLossR:
@@ -1341,6 +1461,38 @@ info:
   title: Tradebot API
   version: "1.0"
 paths:
+  /api/analytics/edge-breakdown:
+    get:
+      description: Queries resolved dbo.Predictions joined with closed dbo.Trades
+        and groups win rate and ExpectancyR by UTC session (ASIA/LONDON/NY), market
+        regime, and strategyId.
+      parameters:
+      - description: Optional symbol filter (e.g. SOLUSDT, GC=F)
+        in: query
+        name: symbol
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/models.EdgeBreakdownResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Analytics edge breakdown by session, regime, and strategy
+      tags:
+      - Analytics
   /api/analyze:
     get:
       description: Aggregates DataSnapshot (OHLCV, HTF, Order Book, Derivatives, Metrics,
@@ -1523,6 +1675,30 @@ paths:
           schema:
             $ref: '#/definitions/handlers.ErrorResponse'
       summary: List prediction journal
+      tags:
+      - Bot
+  /api/bot/revalidate-all:
+    post:
+      description: 'Triggers the autonomous lifecycle scheduler on demand: refreshes
+        cached candles for watched symbols, runs Walk-Forward validation across all
+        16 strategies, applies auto-quarantine rules, and logs lifecycle transitions
+        to dbo.StrategyLifecycleEvents.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/engine.RevalidateAllResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      summary: Refresh candles and revalidate all strategies
       tags:
       - Bot
   /api/bot/start:

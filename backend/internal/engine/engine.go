@@ -128,9 +128,11 @@ type Engine struct {
 	riskMgr   *risk.Manager
 	streamHub *market.StreamHub
 	funding   FundingProvider
-	dataSvc   data.DataService
-	metaSel   *meta.Selector
-	nowFn     func() time.Time
+	dataSvc     data.DataService
+	metaSel     *meta.Selector
+	lifecycle   LifecycleStore
+	riskPctPerR float64
+	nowFn       func() time.Time
 
 	mu                 sync.Mutex
 	tickMu             sync.Mutex
@@ -162,6 +164,10 @@ func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, risk
 	if riskMgr == nil {
 		riskMgr = risk.NewManager(risk.DefaultConfig())
 	}
+	var ls LifecycleStore
+	if cast, ok := store.(LifecycleStore); ok {
+		ls = cast
+	}
 	return &Engine{
 		store:             store,
 		feed:              feed,
@@ -169,6 +175,8 @@ func NewEngine(store EngineStore, feed HistoryFetcher, broker *PaperBroker, risk
 		riskMgr:           riskMgr,
 		funding:           market.NewFundingClient(),
 		metaSel:           meta.NewSelector(store),
+		lifecycle:         ls,
+		riskPctPerR:       risk.DefaultConfig().RiskPerTradePct * 100.0,
 		nowFn:             func() time.Time { return time.Now().UTC() },
 		watchedSymbols:    append([]string(nil), DefaultWatchSymbols...),
 		watchedTimeframes: append([]string(nil), DefaultWatchTimeframes...),
@@ -192,6 +200,18 @@ func (e *Engine) SetDataService(ds data.DataService) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.dataSvc = ds
+}
+
+func (e *Engine) SetLifecycleStore(ls LifecycleStore) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lifecycle = ls
+}
+
+func (e *Engine) WatchedTargets() (symbols, timeframes []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.watchedSymbols...), append([]string(nil), e.watchedTimeframes...)
 }
 
 // AttachStreamHub wires a live StreamHub so every live market tick immediately feeds
@@ -728,6 +748,10 @@ func (e *Engine) evaluateSnapshot(
 		return err
 	}
 
+	features := BuildPredictionFeatures(&evalSnap, window, closedHTF, pa, regRes, fundingPtr, signalBar.OpenTime.UTC())
+	featuresBytes, _ := json.Marshal(features)
+	featuresJSON := string(featuresBytes)
+
 	// Execute weighted Meta-Strategy consensus when LONG or SHORT passes statistical + regime + rolling expectancy gates.
 	if metaDec.Decision == meta.DecisionLong || metaDec.Decision == meta.DecisionShort {
 		winnerID := metaDec.WinningStrategyID
@@ -791,19 +815,20 @@ func (e *Engine) evaluateSnapshot(
 			})
 			expAt := signalBar.OpenTime.UTC().Add(time.Duration(MaxPendingSetupCandles) * dur)
 			pred, err := e.store.InsertPrediction(ctx, models.Prediction{
-				SymbolID:   sym.ID,
-				Timeframe:  tf,
-				StrategyID: winnerID,
-				Regime:     string(regRes.Regime),
-				Direction:  string(dir),
-				EntryPrice: metaDec.Entry,
-				StopLoss:   metaDec.StopLoss,
-				TakeProfit: metaDec.TakeProfit,
-				ExpectedRR: metaDec.ExpectedRR,
-				Confidence: metaDec.Confidence,
-				ReasonJSON: string(reasonBytes),
-				Status:     "PENDING",
-				ExpiresAt:  &expAt,
+				SymbolID:     sym.ID,
+				Timeframe:    tf,
+				StrategyID:   winnerID,
+				Regime:       string(regRes.Regime),
+				Direction:    string(dir),
+				EntryPrice:   metaDec.Entry,
+				StopLoss:     metaDec.StopLoss,
+				TakeProfit:   metaDec.TakeProfit,
+				ExpectedRR:   metaDec.ExpectedRR,
+				Confidence:   metaDec.Confidence,
+				ReasonJSON:   string(reasonBytes),
+				FeaturesJSON: featuresJSON,
+				Status:       "PENDING",
+				ExpiresAt:    &expAt,
 			})
 			if err != nil {
 				return err
@@ -868,19 +893,20 @@ func (e *Engine) evaluateSnapshot(
 		})
 		expAt := signalBar.OpenTime.UTC().Add(time.Duration(MaxPendingSetupCandles) * dur)
 		pred, err := e.store.InsertPrediction(ctx, models.Prediction{
-			SymbolID:   sym.ID,
-			Timeframe:  tf,
-			StrategyID: sd.StrategyID,
-			Regime:     string(regRes.Regime),
-			Direction:  string(sd.Vote),
-			EntryPrice: sd.Entry,
-			StopLoss:   sd.StopLoss,
-			TakeProfit: sd.TakeProfit,
-			ExpectedRR: sd.ExpectedRR,
-			Confidence: sd.RawConfidence,
-			ReasonJSON: string(reasonBytes),
-			Status:     "PENDING",
-			ExpiresAt:  &expAt,
+			SymbolID:     sym.ID,
+			Timeframe:    tf,
+			StrategyID:   sd.StrategyID,
+			Regime:       string(regRes.Regime),
+			Direction:    string(sd.Vote),
+			EntryPrice:   sd.Entry,
+			StopLoss:     sd.StopLoss,
+			TakeProfit:   sd.TakeProfit,
+			ExpectedRR:   sd.ExpectedRR,
+			Confidence:   sd.RawConfidence,
+			ReasonJSON:   string(reasonBytes),
+			FeaturesJSON: featuresJSON,
+			Status:       "PENDING",
+			ExpiresAt:    &expAt,
 		})
 		if err != nil {
 			return err
@@ -1385,7 +1411,23 @@ func (e *Engine) recalculateStrategyStat(ctx context.Context, symbolID int64, ti
 		enabled = false
 	}
 
-	_, err = e.store.UpsertStrategyStat(ctx, models.StrategyStat{
+	// Evaluate live auto-quarantine rules against latest ValidationRun MC P95 Drawdown
+	// and rolling 20-trade ExpectancyR < 0.0.
+	rolling20Exp, rolling20Count := computeExpectancyFromPredictions(preds, QuarantineMinSamples)
+	liveDDPct := maxDrawdownR * e.riskPctPerR
+	var latestVal *db.ValidationRun
+	if runs, rErr := e.store.ListValidationRuns(ctx, symbolID, timeframe, strategyID, 1); rErr == nil && len(runs) > 0 {
+		vr := runs[0]
+		latestVal = &vr
+	}
+	mcP95DD := 0.0
+	valOK := true
+	if latestVal != nil {
+		mcP95DD = latestVal.MonteCarloP95Drawdown
+		valOK = latestVal.Approved || isLivePaperValidationRun(latestVal)
+	}
+
+	stat := models.StrategyStat{
 		SymbolID:     symbolID,
 		Timeframe:    timeframe,
 		StrategyID:   strategyID,
@@ -1398,8 +1440,50 @@ func (e *Engine) recalculateStrategyStat(ctx context.Context, symbolID int64, ti
 		ProfitFactor: pf,
 		MaxDrawdownR: maxDrawdownR,
 		IsEnabled:    enabled,
-	})
-	return err
+	}
+
+	toState, lcReason, shouldQuarantine := evaluateLifecycleState(valOK, mcP95DD, stat, liveDDPct, rolling20Exp, rolling20Count)
+	if shouldQuarantine {
+		stat.IsEnabled = false
+	}
+
+	if _, err = e.store.UpsertStrategyStat(ctx, stat); err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	ls := e.lifecycle
+	e.mu.Unlock()
+	if ls != nil && toState != "" {
+		prev, pErr := ls.GetLatestLifecycleEvent(ctx, symbolID, timeframe, strategyID, regime)
+		if pErr == nil && (prev == nil || prev.ToState != toState) {
+			fromState := "NONE"
+			if prev != nil {
+				fromState = prev.ToState
+			}
+			_, _ = ls.InsertLifecycleEvent(ctx, models.StrategyLifecycleEvent{
+				SymbolID:    symbolID,
+				Timeframe:   timeframe,
+				StrategyID:  strategyID,
+				Regime:      regime,
+				FromState:   fromState,
+				ToState:     toState,
+				Reason:      lcReason,
+				ExpectancyR: roundFeat4(rolling20Exp),
+				DrawdownPct: roundFeat4(liveDDPct),
+				MCP95DDPct:  roundFeat4(mcP95DD),
+				SampleSize:  rolling20Count,
+			})
+			e.logDecision(DecisionLog{
+				Time:       e.nowFn(),
+				Timeframe:  timeframe,
+				StrategyID: strategyID,
+				Action:     "LIFECYCLE",
+				Reason:     fmt.Sprintf("%s -> %s (%s): %s", fromState, toState, regime, lcReason),
+			})
+		}
+	}
+	return nil
 }
 
 func (e *Engine) ListPredictions(ctx context.Context, symbolQuery, timeframe, strategyID, status string, limit int) ([]models.Prediction, error) {

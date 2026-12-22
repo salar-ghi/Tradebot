@@ -76,6 +76,7 @@ type Prediction struct {
 	ExpectedRR   float64    `json:"expectedRR"`
 	Confidence   float64    `json:"confidence"`
 	ReasonJSON   string     `json:"reasonJson"`
+	FeaturesJSON string     `json:"featuresJson,omitempty"`
 	Status       string     `json:"status"` // "PENDING" | "WIN" | "LOSS" | "EXPIRED"
 	ActualR      *float64   `json:"actualR,omitempty"`
 	MFE          *float64   `json:"mfe,omitempty"`
@@ -188,4 +189,66 @@ type BacktestRun struct {
 	MaxDrawdownPct float64   `json:"maxDrawdownPct"`
 	NetPnLPct      float64   `json:"netPnlPct"`
 	CreatedAt      time.Time `json:"createdAt"`
+}
+
+// PredictionFeatures is a flat, ML-ready snapshot of market conditions captured at decision time.
+type PredictionFeatures struct {
+	Regime       string   `json:"regime"`
+	ADX14        float64  `json:"adx14"`
+	ATRPct       float64  `json:"atrPct"`
+	RSI14        float64  `json:"rsi14"`
+	VolumeZScore *float64 `json:"volumeZScore"`
+	HTFBias      string   `json:"htfBias"`
+	DXYTrend     string   `json:"dxyTrend"`
+	BTCCorr      *float64 `json:"btcCorr"`
+	FundingRate  *float64 `json:"fundingRate"`
+	UTCHour      int      `json:"utcHour"`
+	DayOfWeek    int      `json:"dayOfWeek"` // 0=Sunday .. 6=Saturday
+	Session      string   `json:"session"`   // "ASIA" | "LONDON" | "NY"
+}
+
+type EdgeBucket struct {
+	Key          string  `json:"key"`
+	SampleSize   int     `json:"sampleSize"`
+	Wins         int     `json:"wins"`
+	Losses       int     `json:"losses"`
+	WinRate      float64 `json:"winRate"`
+	AvgWinR      float64 `json:"avgWinR"`
+	AvgLossR     float64 `json:"avgLossR"`
+	ExpectancyR  float64 `json:"expectancyR"`
+	TotalPnLR    float64 `json:"totalPnlR"`
+	TotalPnL     float64 `json:"totalPnl"`
+	ProfitFactor float64 `json:"profitFactor"`
+}
+
+type EdgeBreakdownResponse struct {
+	Symbol       string       `json:"symbol,omitempty"`
+	TotalSamples int          `json:"totalSamples"`
+	Overall      EdgeBucket   `json:"overall"`
+	BySession    []EdgeBucket `json:"bySession"`
+	ByRegime     []EdgeBucket `json:"byRegime"`
+	ByStrategy   []EdgeBucket `json:"byStrategy"`
+}
+
+const (
+	LifecycleProvisional = "PROVISIONAL"
+	LifecycleActive      = "ACTIVE"
+	LifecycleQuarantined = "QUARANTINED"
+)
+
+type StrategyLifecycleEvent struct {
+	ID           int64     `json:"id"`
+	SymbolID     int64     `json:"symbolId"`
+	ExchangePair string    `json:"exchangePair,omitempty"`
+	Timeframe    string    `json:"timeframe"`
+	StrategyID   string    `json:"strategyId"`
+	Regime       string    `json:"regime"`
+	FromState    string    `json:"fromState"`
+	ToState      string    `json:"toState"`
+	Reason       string    `json:"reason"`
+	ExpectancyR  float64   `json:"expectancyR"`
+	DrawdownPct  float64   `json:"drawdownPct"`
+	MCP95DDPct   float64   `json:"mcP95DdPct"`
+	SampleSize   int       `json:"sampleSize"`
+	CreatedAt    time.Time `json:"createdAt"`
 }
