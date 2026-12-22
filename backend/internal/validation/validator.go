@@ -268,7 +268,14 @@ func (s *Service) ValidateAndSave(ctx context.Context, req ValidateRequest) (*Va
 		cfg.Cost.SlippageBps = req.SlippageBps
 	}
 
-	results := validateTargets(ctx, sym, tf, snap.Candles, snap.HTFCandles, targets, cfg)
+	benchmarks := benchmarkSeries{
+		dxy:  snap.DXYCandles,
+		btc:  snap.BTCCandles,
+		eur:  snap.EURCandles,
+		gold: snap.GoldCandles,
+		oil:  snap.OilCandles,
+	}
+	results := validateTargets(ctx, sym, tf, snap.Candles, snap.HTFCandles, benchmarks, targets, cfg)
 	approvedCount := 0
 	for i := range results {
 		if results[i].Approved {
@@ -382,7 +389,7 @@ func ValidateStrategy(
 	if err != nil {
 		return ValidationResult{}, err
 	}
-	res := validateTargets(ctx, symbol, timeframe, candles, htfCandles, targets[:1], cfg)
+	res := validateTargets(ctx, symbol, timeframe, candles, htfCandles, benchmarkSeries{}, targets[:1], cfg)
 	return res[0], nil
 }
 
@@ -456,11 +463,24 @@ type foldBounds struct {
 	testEnd    int
 }
 
+type benchmarkSeries struct {
+	dxy  []models.Candle
+	btc  []models.Candle
+	eur  []models.Candle
+	gold []models.Candle
+	oil  []models.Candle
+}
+
 type precomputedBar struct {
-	window    []models.Candle
-	closedHTF []models.Candle
-	regimeRes strategy.RegimeResult
-	pa        priceaction.Analysis
+	window      []models.Candle
+	closedHTF   []models.Candle
+	dxyCandles  []models.Candle
+	btcCandles  []models.Candle
+	eurCandles  []models.Candle
+	goldCandles []models.Candle
+	oilCandles  []models.Candle
+	regimeRes   strategy.RegimeResult
+	pa          priceaction.Analysis
 }
 
 func boundFolds(folds int) int {
@@ -557,12 +577,48 @@ func buildWalkForwardFolds(n, folds int, trainRatio float64) ([]foldBounds, bool
 	return out, true
 }
 
+func validationHigherTimeframeFor(tf string) (string, bool) {
+	switch tf {
+	case "5m":
+		return "1h", true
+	case "15m", "30m":
+		return "4h", true
+	case "1h":
+		return "1d", true
+	case "4h":
+		return "1w", true
+	case "1d":
+		return "1mo", true
+	default:
+		return "", false
+	}
+}
+
+func sliceCandlesUpTo(ordered []models.Candle, cutoff time.Time, maxBars int) []models.Candle {
+	if len(ordered) == 0 {
+		return nil
+	}
+	cut := cutoff.UTC()
+	idx := sort.Search(len(ordered), func(i int) bool {
+		return ordered[i].OpenTime.UTC().After(cut)
+	})
+	if idx == 0 {
+		return nil
+	}
+	start := 0
+	if maxBars > 0 && idx > maxBars {
+		start = idx - maxBars
+	}
+	return ordered[start:idx]
+}
+
 func validateTargets(
 	ctx context.Context,
 	symbol models.Symbol,
 	timeframe string,
 	candles []models.Candle,
 	htfCandles []models.Candle,
+	benchmarks benchmarkSeries,
 	targets []simTarget,
 	cfg Config,
 ) []ValidationResult {
@@ -572,7 +628,12 @@ func validateTargets(
 		ordered = ordered[len(ordered)-cfg.MaxCandles:]
 	}
 	orderedHTF := sortedCandlesCopy(htfCandles)
-	htfTF, hasHTF := strategy.HigherTimeframeFor(timeframe)
+	orderedDXY := sortedCandlesCopy(benchmarks.dxy)
+	orderedBTC := sortedCandlesCopy(benchmarks.btc)
+	orderedEUR := sortedCandlesCopy(benchmarks.eur)
+	orderedGold := sortedCandlesCopy(benchmarks.gold)
+	orderedOil := sortedCandlesCopy(benchmarks.oil)
+	htfTF, hasHTF := validationHigherTimeframeFor(timeframe)
 	tfDur := strategy.TimeframeDuration(timeframe)
 	htfDur := strategy.TimeframeDuration(htfTF)
 
@@ -604,18 +665,24 @@ func validateTargets(
 			winStart = 0
 		}
 		window := ordered[winStart : idx+1]
+		barTime := ordered[idx].OpenTime.UTC()
 		var closedHTF []models.Candle
 		if hasHTF && len(orderedHTF) > 0 {
-			cutoff := ordered[idx].OpenTime.UTC().Add(tfDur)
+			cutoff := barTime.Add(tfDur)
 			closedHTF = strategy.CompletedHTFCandles(orderedHTF, htfDur, cutoff, 250)
 		}
 		regRes := strategy.ClassifyRegime(window)
 		pa := priceaction.AnalyzeDefault(window, timeframe)
 		bc := &precomputedBar{
-			window:    window,
-			closedHTF: closedHTF,
-			regimeRes: regRes,
-			pa:        pa,
+			window:      window,
+			closedHTF:   closedHTF,
+			dxyCandles:  sliceCandlesUpTo(orderedDXY, barTime, cfg.SlidingLookback),
+			btcCandles:  sliceCandlesUpTo(orderedBTC, barTime, cfg.SlidingLookback),
+			eurCandles:  sliceCandlesUpTo(orderedEUR, barTime, cfg.SlidingLookback),
+			goldCandles: sliceCandlesUpTo(orderedGold, barTime, cfg.SlidingLookback),
+			oilCandles:  sliceCandlesUpTo(orderedOil, barTime, cfg.SlidingLookback),
+			regimeRes:   regRes,
+			pa:          pa,
 		}
 		barCache[idx] = bc
 		return bc
@@ -904,6 +971,11 @@ func evalTargetAt(
 			Candles:      bc.window,
 			HTFTimeframe: htfTF,
 			HTFCandles:   bc.closedHTF,
+			DXYCandles:   bc.dxyCandles,
+			BTCCandles:   bc.btcCandles,
+			EURCandles:   bc.eurCandles,
+			GoldCandles:  bc.goldCandles,
+			OilCandles:   bc.oilCandles,
 		}
 		vote := target.plug.Evaluate(&snap, &bc.pa, bc.regimeRes.Regime)
 		if vote.Signal == strategy.SignalNeutral || vote.Confidence < cfg.MinConfidence {

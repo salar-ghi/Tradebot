@@ -306,7 +306,7 @@ export function TokenStrategyLab({
           const msg =
             anaRes.reason instanceof Error
               ? anaRes.reason.message
-              : "خطا در تحلیل ۱۰ استراتژی";
+              : "خطا در تحلیل استراتژی‌ها";
           errors.push(`تحلیل استراتژی‌ها: ${msg}`);
         }
 
@@ -480,7 +480,7 @@ export function TokenStrategyLab({
     setValidationError(null);
     setError(null);
     try {
-      await runValidation({ symbol, timeframe, folds: 3 });
+      await runValidation({ symbol, timeframe, folds: 3 }, controller.signal);
       if (controller.signal.aborted || valSeqRef.current !== seq) {
         return;
       }
@@ -835,7 +835,9 @@ export function TokenStrategyLab({
 
           <Card>
             <CardContent className="p-3.5">
-              <p className="text-xs text-slate-500">برآیند اولیه آراء (۱۰ استراتژی)</p>
+              <p className="text-xs text-slate-500">
+                برآیند اولیه آراء ({analysis?.votes.length ?? 16} استراتژی)
+              </p>
               <div className="mt-1.5 flex items-center justify-between gap-2">
                 {signalBadge(analysis?.consensus.signal ?? "NEUTRAL")}
                 <span dir="ltr" className="font-mono text-xs text-slate-700">
@@ -922,13 +924,19 @@ export function TokenStrategyLab({
                           snap?.sourceErrors?.order_book
                       );
                     const isErrorState = Boolean(metaError) || (hasOnChainError && confPct === 0);
+                    const isLivePaper =
+                      Boolean(sd?.livePaperRequired) ||
+                      valRun?.result?.status === "LIVE_PAPER_REQUIRED";
                     const isApproved = !isErrorState && sd?.status === "TRUSTED";
+                    const isProvisional = isApproved && Boolean(sd?.provisional);
                     const rejectionText =
                       sd && sd.status === "DISABLED"
                         ? sd.reasonFa
-                        : valRun && !valRun.approved
-                          ? valRun.rejectionReasonFa
-                          : "";
+                        : isLivePaper && valRun?.result?.explanationFa
+                          ? valRun.result.explanationFa
+                          : valRun && !valRun.approved
+                            ? valRun.rejectionReasonFa
+                            : "";
                     return (
                       <div
                         key={v.strategyId}
@@ -956,11 +964,37 @@ export function TokenStrategyLab({
                                 خطا
                               </Badge>
                             ) : isApproved ? (
+                              <>
+                                {isLivePaper ? (
+                                  <Badge
+                                    variant="info"
+                                    className="gap-1 border-sky-200 bg-sky-100 text-sky-900"
+                                  >
+                                    نیازمند معامله آزمایشی زنده
+                                  </Badge>
+                                ) : (
+                                  <Badge
+                                    variant="success"
+                                    className="gap-1 border-emerald-200 bg-emerald-100 text-emerald-800"
+                                  >
+                                    تأیید شده
+                                  </Badge>
+                                )}
+                                {isProvisional && (
+                                  <Badge
+                                    variant="outline"
+                                    className="gap-1 border-amber-300 bg-amber-50 text-amber-900"
+                                  >
+                                    آزمایشی ۰.۵×
+                                  </Badge>
+                                )}
+                              </>
+                            ) : isLivePaper ? (
                               <Badge
-                                variant="success"
-                                className="gap-1 border-emerald-200 bg-emerald-100 text-emerald-800"
+                                variant="info"
+                                className="gap-1 border-sky-200 bg-sky-100 text-sky-900"
                               >
-                                تأیید شده
+                                نیازمند معامله آزمایشی زنده
                               </Badge>
                             ) : (
                               <Badge
@@ -1160,9 +1194,25 @@ export function TokenStrategyLab({
                       key={sd.strategyId}
                       className="rounded-lg border border-emerald-100 bg-emerald-50/50 p-2.5"
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold text-slate-900">{sd.nameFa}</span>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {sd.livePaperRequired && (
+                            <Badge
+                              variant="info"
+                              className="border-sky-200 bg-sky-100 text-[10px] text-sky-900"
+                            >
+                              نیازمند معامله آزمایشی زنده
+                            </Badge>
+                          )}
+                          {sd.provisional && (
+                            <Badge
+                              variant="outline"
+                              className="border-amber-300 bg-amber-50 text-[10px] text-amber-900"
+                            >
+                              آزمایشی ۰.۵×
+                            </Badge>
+                          )}
                           {signalBadge(sd.vote)}
                           <span dir="ltr" className="font-mono text-[11px] text-emerald-800">
                             W={fmtNum(sd.weight, 2)}
@@ -1287,6 +1337,7 @@ export function TokenStrategyLab({
                     {latestValidationByStrategy.map((run) => {
                       const isExpanded = expandedRunId === run.id;
                       const explain = run.result?.explainFa;
+                      const isLivePaperRun = run.result?.status === "LIVE_PAPER_REQUIRED";
                       return (
                         <Fragment key={run.id}>
                           <TableRow>
@@ -1302,6 +1353,13 @@ export function TokenStrategyLab({
                                   <CheckCircle2 className="h-3.5 w-3.5" />
                                   تایید شده
                                 </Badge>
+                              ) : isLivePaperRun ? (
+                                <Badge
+                                  variant="info"
+                                  className="gap-1 border-sky-200 bg-sky-100 text-sky-900"
+                                >
+                                  نیازمند معامله آزمایشی زنده
+                                </Badge>
                               ) : (
                                 <Badge
                                   variant="outline"
@@ -1312,39 +1370,49 @@ export function TokenStrategyLab({
                               )}
                             </TableCell>
                             <TableCell dir="ltr" className="text-right font-mono text-xs">
-                              {run.oosSampleSize}
+                              {isLivePaperRun ? "—" : run.oosSampleSize}
                             </TableCell>
                             <TableCell
                               dir="ltr"
                               className={`text-right font-mono text-xs font-semibold ${
-                                run.oosSharpe >= 1.5 ? "text-emerald-700" : "text-red-600"
+                                isLivePaperRun
+                                  ? "text-slate-400"
+                                  : run.oosSharpe >= 1.5
+                                    ? "text-emerald-700"
+                                    : "text-red-600"
                               }`}
                             >
-                              {fmtNum(run.oosSharpe, 2)}
+                              {isLivePaperRun ? "—" : fmtNum(run.oosSharpe, 2)}
                             </TableCell>
                             <TableCell
                               dir="ltr"
                               className={`text-right font-mono text-xs font-semibold ${
-                                run.oosProfitFactor >= 1.3 ? "text-emerald-700" : "text-red-600"
+                                isLivePaperRun
+                                  ? "text-slate-400"
+                                  : run.oosProfitFactor >= 1.3
+                                    ? "text-emerald-700"
+                                    : "text-red-600"
                               }`}
                             >
-                              {fmtNum(run.oosProfitFactor, 2)}
+                              {isLivePaperRun ? "—" : fmtNum(run.oosProfitFactor, 2)}
                             </TableCell>
                             <TableCell dir="ltr" className="text-right font-mono text-xs">
-                              {fmtNum(run.oosExpectancyR, 2)}R
+                              {isLivePaperRun ? "—" : `${fmtNum(run.oosExpectancyR, 2)}R`}
                             </TableCell>
                             <TableCell
                               dir="ltr"
                               className={`text-right font-mono text-xs font-semibold ${
-                                run.oosSampleSize > 0 && run.monteCarloP95Drawdown <= 15
-                                  ? "text-emerald-700"
-                                  : "text-red-600"
+                                isLivePaperRun
+                                  ? "text-slate-400"
+                                  : run.oosSampleSize > 0 && run.monteCarloP95Drawdown <= 15
+                                    ? "text-emerald-700"
+                                    : "text-red-600"
                               }`}
                             >
-                              {fmtNum(run.monteCarloP95Drawdown, 2)}%
+                              {isLivePaperRun ? "—" : `${fmtNum(run.monteCarloP95Drawdown, 2)}%`}
                             </TableCell>
                             <TableCell dir="ltr" className="text-right font-mono text-xs">
-                              {fmtNum(run.monteCarloP5Return, 2)}%
+                              {isLivePaperRun ? "—" : `${fmtNum(run.monteCarloP5Return, 2)}%`}
                             </TableCell>
                             <TableCell>
                               <Button
@@ -1364,10 +1432,17 @@ export function TokenStrategyLab({
                             <TableRow key={`${run.id}-details`} className="bg-slate-50/90">
                               <TableCell colSpan={9} className="p-3 text-xs leading-relaxed text-slate-700">
                                 <div className="space-y-1.5">
-                                  {!run.approved && run.rejectionReasonFa && (
-                                    <p className="font-semibold text-red-700">
-                                      دلیل رد شدن: {run.rejectionReasonFa}
+                                  {isLivePaperRun && run.result?.explanationFa ? (
+                                    <p className="font-semibold text-sky-800">
+                                      {run.result.explanationFa}
                                     </p>
+                                  ) : (
+                                    !run.approved &&
+                                    run.rejectionReasonFa && (
+                                      <p className="font-semibold text-red-700">
+                                        دلیل رد شدن: {run.rejectionReasonFa}
+                                      </p>
+                                    )
                                   )}
                                   {explain ? (
                                     <>

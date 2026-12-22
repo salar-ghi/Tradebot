@@ -49,6 +49,7 @@ type StrategyDecision struct {
 	DescriptionFA         string                    `json:"descriptionFa"`
 	Status                StrategyTrustStatus       `json:"status"`
 	Provisional           bool                      `json:"provisional"`
+	LivePaperRequired     bool                      `json:"livePaperRequired,omitempty"`
 	Vote                  strategy.VoteSignal       `json:"vote"`
 	RawConfidence         float64                   `json:"rawConfidence"`
 	Weight                float64                   `json:"weight"`
@@ -196,6 +197,7 @@ func (sel *Selector) Evaluate(
 
 		valRun, hasVal := latestValByStrat[vote.StrategyID]
 		statApproved := hasVal && valRun.Approved
+		livePaper := hasVal && (isLivePaperRequiredRun(valRun) || (!valRun.Approved && strings.TrimSpace(valRun.RejectionReasonFA) == "" && isLivePaperRequiredStrategy(vote.StrategyID)))
 
 		var stat *models.StrategyStat
 		if sel != nil && sel.store != nil && sym.ID > 0 {
@@ -209,16 +211,12 @@ func (sel *Selector) Evaluate(
 		var failReasons []string
 		if !hasVal {
 			failReasons = append(failReasons, "هنوز در آزمون آماری (ValidationRuns) ارزیابی نشده است")
-		} else if !valRun.Approved {
-			if isLivePaperRequiredRun(valRun) {
-				failReasons = append(failReasons, "نیازمند ارزیابی زنده/آزمایشی (LIVE_PAPER_REQUIRED): داده صرفاً کندلی برای تایید کافی نیست و عملکرد زنده هنوز تایید نشده است")
-			} else {
-				rej := strings.TrimSpace(valRun.RejectionReasonFA)
-				if rej == "" {
-					rej = "معیارهای آماری اعتبارسنجی را کسب نکرده است"
-				}
-				failReasons = append(failReasons, "در اعتبارسنجی آماری رد شده ("+rej+")")
+		} else if !valRun.Approved && !livePaper {
+			rej := strings.TrimSpace(valRun.RejectionReasonFA)
+			if rej == "" {
+				rej = "معیارهای آماری اعتبارسنجی را کسب نکرده است"
 			}
+			failReasons = append(failReasons, "در اعتبارسنجی آماری رد شده ("+rej+")")
 		}
 		if !regimeMatched {
 			failReasons = append(failReasons, fmt.Sprintf("با رژیم فعلی «%s» هم‌خوانی ندارد", regNameFA))
@@ -227,17 +225,15 @@ func (sel *Selector) Evaluate(
 		var sampleSize int
 		var expR float64
 		provisional := false
-		if stat == nil || stat.SampleSize < MinStatsSampleSize {
-			if stat != nil {
-				sampleSize = stat.SampleSize
-				expR = stat.ExpectancyR
-			}
+		if stat == nil {
 			provisional = true
 		} else {
 			sampleSize = stat.SampleSize
 			expR = stat.ExpectancyR
 			if !stat.IsEnabled {
 				failReasons = append(failReasons, fmt.Sprintf("در جدول StrategyStats برای رژیم «%s» غیرفعال شده است (Expectancy=%.2fR)", regNameFA, stat.ExpectancyR))
+			} else if stat.SampleSize < MinStatsSampleSize {
+				provisional = true
 			} else if stat.ExpectancyR < MinRollingExpectancyR {
 				failReasons = append(failReasons, fmt.Sprintf("امید ریاضی غلتان در رژیم «%s» برابر %.2fR و کمتر از حداقل %.2fR است", regNameFA, stat.ExpectancyR, MinRollingExpectancyR))
 			}
@@ -249,6 +245,7 @@ func (sel *Selector) Evaluate(
 			NameFA:                vote.NameFA,
 			Category:              vote.Category,
 			DescriptionFA:         vote.DescriptionFA,
+			LivePaperRequired:     livePaper,
 			Vote:                  vote.Signal,
 			RawConfidence:         vote.Confidence,
 			RegimeMatched:         regimeMatched,
@@ -292,7 +289,17 @@ func (sel *Selector) Evaluate(
 		sd.Status = StatusTrusted
 		sd.Provisional = provisional
 		sd.Weight = weight
-		if provisional {
+		if livePaper && provisional {
+			sd.ReasonFA = fmt.Sprintf(
+				"مورد اعتماد موقت (LIVE_PAPER_REQUIRED · آزمایشی 0.5x، وزن %.2f): هم‌راستا با رژیم «%s»؛ با %d معامله ثبت‌شده در انتظار تکمیل حداقل %d نمونه برای ارزیابی قطعی Expectancy >= %.2fR.",
+				weight, regNameFA, sampleSize, MinStatsSampleSize, MinRollingExpectancyR,
+			)
+		} else if livePaper {
+			sd.ReasonFA = fmt.Sprintf(
+				"مورد اعتماد متا-استراتژی (LIVE_PAPER_REQUIRED، وزن %.2f): هم‌راستایی رژیم «%s» و عملکرد زنده/آزمایشی تاییدشده (Expectancy=%.2fR از %d نمونه).",
+				weight, regNameFA, expR, sampleSize,
+			)
+		} else if provisional {
 			sd.ReasonFA = fmt.Sprintf(
 				"مورد اعتماد موقت متا-استراتژی (Provisional 0.5x، وزن %.2f): تایید آماری (Sharpe=%.2f، PF=%.2f، MC DD=%.1f%%) و هم‌راستایی رژیم «%s»؛ با %d معامله ثبت‌شده در فاز راه‌اندازی سرد (کمتر از %d نمونه لازم برای اعمال آستانه Expectancy).",
 				weight, valRun.OOSSharpe, valRun.OOSProfitFactor, valRun.MonteCarloP95Drawdown, regNameFA, sampleSize, MinStatsSampleSize,
@@ -415,6 +422,15 @@ func clampFloat(v, lo, hi float64) float64 {
 
 func round1(v float64) float64 {
 	return math.Round(v*10) / 10
+}
+
+func isLivePaperRequiredStrategy(strategyID string) bool {
+	switch strings.ToLower(strings.TrimSpace(strategyID)) {
+	case "funding_oi_sentiment", "onchain_activity_spike", "macro_news_filter":
+		return true
+	default:
+		return false
+	}
 }
 
 func isLivePaperRequiredRun(run db.ValidationRun) bool {

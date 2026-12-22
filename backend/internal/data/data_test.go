@@ -285,13 +285,36 @@ func TestDataService_HydratesAndCachesDXYAndBenchmarks(t *testing.T) {
 		t.Fatalf("expected cached DX-Y.NYB reused (calls=%d)", yahooDirect.calls.Load())
 	}
 
-	// 3. Crypto snapshot populates BTCCandles, Gold/Oil proxies, and CoinGecko Volume24hUSD / MarketCap ratio.
+	// 3. Crypto snapshot populates DXYCandles (cached), BTCCandles, Gold/Oil proxies, and CoinGecko Volume24hUSD / MarketCap ratio.
 	solSnap, err := svc.GetSnapshot(ctx, "SOLUSDT", "1h")
 	if err != nil {
 		t.Fatalf("GetSnapshot SOLUSDT: %v", err)
 	}
+	if len(solSnap.DXYCandles) != 1 || yahooDirect.calls.Load() != 1 {
+		t.Fatalf("expected cached DX-Y.NYB hydrated on crypto snapshot (dxy=%d calls=%d)", len(solSnap.DXYCandles), yahooDirect.calls.Load())
+	}
 	if len(solSnap.BTCCandles) != 1 || solSnap.Volume24hUSD == nil || *solSnap.Volume24hUSD != 3330000000.0 ||
 		solSnap.VolumeMarketCapRatio == nil || *solSnap.VolumeMarketCapRatio < 0.099 || *solSnap.VolumeMarketCapRatio > 0.101 {
 		t.Fatalf("expected BTCCandles & Volume/MarketCap ratio=0.10, got %+v", solSnap)
+	}
+}
+
+func TestHigherTimeframeFor_AllSupportedMappings(t *testing.T) {
+	want := map[string]string{
+		"5m":  "1h",
+		"15m": "4h",
+		"30m": "4h",
+		"1h":  "1d",
+		"4h":  "1w",
+		"1d":  "1mo",
+	}
+	for tf, exp := range want {
+		got, ok := higherTimeframeFor(tf)
+		if !ok || got != exp {
+			t.Fatalf("higherTimeframeFor(%q) = (%q, %v), want (%q, true)", tf, got, ok, exp)
+		}
+	}
+	if got, ok := higherTimeframeFor("1w"); ok || got != "" {
+		t.Fatalf("expected no HTF for 1w, got (%q, %v)", got, ok)
 	}
 }

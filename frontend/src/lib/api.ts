@@ -294,11 +294,12 @@ function getJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
   return requestJSON<T>(path, signal ? { signal } : undefined);
 }
 
-function postJSON<T>(path: string, body?: unknown): Promise<T> {
+function postJSON<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   return requestJSON<T>(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    ...(signal ? { signal } : {}),
   });
 }
 
@@ -341,8 +342,8 @@ export function fetchPriceAction(
   return getJSON<PriceActionResponse>(`/api/price-action?${params.toString()}`);
 }
 
-export function fetchBotStatus() {
-  return getJSON<BotStatus>("/api/bot/status");
+export function fetchBotStatus(signal?: AbortSignal) {
+  return getJSON<BotStatus>("/api/bot/status", signal);
 }
 
 export function startBot(opts?: { symbols?: string[]; timeframes?: string[] }) {
@@ -357,12 +358,21 @@ export function triggerKillSwitch() {
   return postJSON<{ status: BotStatus; closedPositions: number }>("/api/bot/kill-switch", {});
 }
 
-export function fetchBotPredictions(limit = 100, symbol?: string, timeframe?: string, status?: string) {
+export function fetchBotPredictions(
+  limit = 100,
+  symbol?: string,
+  timeframe?: string,
+  status?: string,
+  signal?: AbortSignal
+) {
   const params = new URLSearchParams({ limit: String(limit) });
   if (symbol) params.set("symbol", symbol);
   if (timeframe) params.set("timeframe", timeframe);
   if (status) params.set("status", status);
-  return getJSON<{ predictions: PredictionItem[] }>(`/api/bot/predictions?${params.toString()}`);
+  return getJSON<{ predictions: PredictionItem[] }>(
+    `/api/bot/predictions?${params.toString()}`,
+    signal
+  );
 }
 
 export type LiveCandleEvent = {
@@ -414,8 +424,8 @@ export function fetchMetrics(symbol: string) {
   return getJSON<AssetMetricsResponse>(`/api/metrics?${params.toString()}`);
 }
 
-export function fetchBotStrategyStats() {
-  return getJSON<{ stats: StrategyStatItem[] }>("/api/bot/strategy-stats");
+export function fetchBotStrategyStats(signal?: AbortSignal) {
+  return getJSON<{ stats: StrategyStatItem[] }>("/api/bot/strategy-stats", signal);
 }
 
 export type MarketRegime = "TRENDING_UP" | "TRENDING_DOWN" | "RANGING" | "HIGH_VOLATILITY";
@@ -556,6 +566,8 @@ export type ValidationResult = {
   strategyName: string;
   strategyNameFa: string;
   category: string;
+  requiresLiveTelemetry?: boolean;
+  status?: "APPROVED" | "REJECTED" | "LIVE_PAPER_REQUIRED";
   candleCount: number;
   foldsCount: number;
   inSample: WindowMetrics;
@@ -564,6 +576,7 @@ export type ValidationResult = {
   gate: ApprovalGateResult;
   approved: boolean;
   rejectionReasonFa: string;
+  explanationFa?: string;
   explainFa: ExplainFA;
   createdAt: string;
 };
@@ -606,8 +619,8 @@ export type ValidationRunView = {
   result?: ValidationResult;
 };
 
-export function runValidation(req: ValidateRequest) {
-  return postJSON<ValidateResponse>("/api/validate", req);
+export function runValidation(req: ValidateRequest, signal?: AbortSignal) {
+  return postJSON<ValidateResponse>("/api/validate", req, signal);
 }
 
 export function fetchValidationRuns(
@@ -638,6 +651,8 @@ export type StrategyDecision = {
   category: StrategyCategory;
   descriptionFa: string;
   status: StrategyTrustStatus;
+  provisional?: boolean;
+  livePaperRequired?: boolean;
   vote: VoteSignal;
   rawConfidence: number;
   weight: number;

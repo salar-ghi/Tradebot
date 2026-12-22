@@ -380,3 +380,61 @@ func TestValidateStrategy_RequiresLiveTelemetry(t *testing.T) {
 		}
 	}
 }
+
+func TestSliceCandlesUpTo_ZeroLookaheadAndBenchmarksPassed(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+
+	// 1. Verify sliceCandlesUpTo strictly excludes candles after cutoff.
+	series := makeOscillatingSeries(40, start)
+	cut := start.Add(19 * time.Hour)
+	sliced := sliceCandlesUpTo(series, cut, 100)
+	if len(sliced) != 20 {
+		t.Fatalf("expected 20 candles <= cutoff, got %d", len(sliced))
+	}
+	if sliced[len(sliced)-1].OpenTime.After(cut) {
+		t.Fatalf("lookahead violation: last candle %v > cutoff %v", sliced[len(sliced)-1].OpenTime, cut)
+	}
+
+	// 2. Verify ValidateAndSave passes time-aligned DXYCandles so macro_trend_bias generates OOS trades on EURUSD=X.
+	n := 360
+	eur := make([]models.Candle, n)
+	dxy := make([]models.Candle, n)
+	for i := 0; i < n; i++ {
+		ts := start.Add(time.Duration(i) * time.Hour)
+		eurPrice := 1.12 - float64(i)*0.0002
+		dxyPrice := 100.0 + float64(i)*0.05
+		eur[i] = models.Candle{
+			Timeframe: "1h", OpenTime: ts,
+			Open: eurPrice + 0.0001, High: eurPrice + 0.0005, Low: eurPrice - 0.0005, Close: eurPrice, Volume: 1000,
+		}
+		dxy[i] = models.Candle{
+			Timeframe: "1h", OpenTime: ts,
+			Open: dxyPrice - 0.02, High: dxyPrice + 0.08, Low: dxyPrice - 0.08, Close: dxyPrice, Volume: 0,
+		}
+	}
+
+	sym := models.Symbol{ID: 3, QueryName: "eurusd", DisplayName: "EUR/USD", ExchangePair: "EURUSD=X", AssetClass: models.AssetForex}
+	store := &memValStore{sym: &sym}
+	ds := &memDataSvc{
+		snap: &data.DataSnapshot{
+			Symbol:     sym,
+			Timeframe:  "1h",
+			CapturedAt: start.Add(time.Duration(n) * time.Hour),
+			Candles:    eur,
+			DXYCandles: dxy,
+		},
+	}
+	resp, err := NewService(ds, store).ValidateAndSave(ctx, ValidateRequest{
+		Symbol:     "EURUSD=X",
+		Timeframe:  "1h",
+		StrategyID: "macro_trend_bias",
+		Folds:      3,
+	})
+	if err != nil {
+		t.Fatalf("ValidateAndSave macro_trend_bias failed: %v", err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].OutOfSample.SampleSize == 0 {
+		t.Fatalf("expected macro_trend_bias to generate OOS trades with aligned DXYCandles, got %+v", resp.Results)
+	}
+}

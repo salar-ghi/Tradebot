@@ -356,19 +356,19 @@ func (s *Service) GetSnapshot(ctx context.Context, symbolQuery, timeframe string
 
 	// 5. Cross-asset benchmarks & CoinGecko 24h volume (with caching).
 	upperPair := strings.ToUpper(resolved.ExchangePair)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dxy, err := s.fetchCachedYahooCandles(ctx, "DX-Y.NYB", tf, now)
+		if err != nil {
+			recordErr("dxy", err)
+			return
+		}
+		mu.Lock()
+		snap.DXYCandles = dxy
+		mu.Unlock()
+	}()
 	if resolved.AssetClass == models.AssetForex {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			dxy, err := s.fetchCachedYahooCandles(ctx, "DX-Y.NYB", tf, now)
-			if err != nil {
-				recordErr("dxy", err)
-				return
-			}
-			mu.Lock()
-			snap.DXYCandles = dxy
-			mu.Unlock()
-		}()
 		if upperPair != "EURUSD=X" {
 			wg.Add(1)
 			go func() {
@@ -672,14 +672,16 @@ func (c *httpCoinVolumeClient) FetchCoinVolume24hUSD(ctx context.Context, coinGe
 
 func higherTimeframeFor(tf string) (string, bool) {
 	switch tf {
-	case "15m":
+	case "5m":
+		return "1h", true
+	case "15m", "30m":
 		return "4h", true
 	case "1h":
 		return "1d", true
-	case "30m":
-		return "4h", false
-	case "5m":
-		return "1h", false
+	case "4h":
+		return "1w", true
+	case "1d":
+		return "1mo", true
 	default:
 		return "", false
 	}

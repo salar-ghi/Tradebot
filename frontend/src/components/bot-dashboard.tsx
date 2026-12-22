@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertOctagon, Bot, Loader2, Play, RefreshCw, Square } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -35,11 +35,17 @@ const STRATEGY_LABELS: Record<string, string> = {
   donchian_breakout: "شکست کانال دونچین (۲۰ کندلی)",
   bollinger_squeeze: "فشردگی بولینگر و رهاسازی نوسان",
   vwap_reversion: "بازگشت به میانگین وزنی حجم (VWAP)",
+  mtf_ema_alignment: "هم‌راستایی EMA چندتایم‌فریمی (20/50)",
   macro_news_filter: "فیلتر اخبار اقتصادی و رویدادهای کلان",
   macro_trend_bias: "سوگیری کلان (DXY / طلا / بیت‌کوین)",
+  inflation_trend_bias: "سوگیری کلان تورم و بازده واقعی (GC=F / CL=F)",
   volatility_regime_break: "شکست رژیم نوسان (ATR + ADX)",
   market_structure_ob_fvg: "ساختار بازار و اردر بلاک / FVG",
+  momentum_factor: "فاکتور مومنتوم تعدیل‌شده به ریسک (۱۲ ساعته)",
+  correlation_breakdown: "شکست همبستگی پیرسون (۲۰ کندلی)",
+  zscore_mean_reversion: "بازگشت آماری به میانگین (Z-Score 20)",
   funding_oi_sentiment: "احساسات مشتقات (فاندینگ، OI و دفتر سفارش)",
+  onchain_activity_spike: "جهش فعالیت آن‌چین و سرعت گردش حجم",
   trend_ob_fvg: "پولبک روند (OB / FVG)",
   liquidity_sweep_reversal: "بازگشت شکار نقدینگی",
   breakout_retest: "شکست و پولبک (BOS)",
@@ -68,19 +74,34 @@ export function BotDashboard() {
   const [timeframesInput, setTimeframesInput] = useState("15m, 1h");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const loadAll = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+
     try {
       const [st, predsRes, statsRes] = await Promise.all([
-        fetchBotStatus(),
-        fetchBotPredictions(80),
-        fetchBotStrategyStats(),
+        fetchBotStatus(controller.signal),
+        fetchBotPredictions(80, undefined, undefined, undefined, controller.signal),
+        fetchBotStrategyStats(controller.signal),
       ]);
+      if (controller.signal.aborted || loadAbortRef.current !== controller) {
+        return;
+      }
       setStatus(st);
       setPredictions(predsRes.predictions ?? []);
       setStats(statsRes.stats ?? []);
       setError(null);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        loadAbortRef.current !== controller ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "خطا در دریافت وضعیت ربات");
     }
   }, []);
@@ -99,6 +120,8 @@ export function BotDashboard() {
     return () => {
       clearInterval(timer);
       es.close();
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
     };
   }, [loadAll]);
 

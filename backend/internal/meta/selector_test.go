@@ -231,13 +231,13 @@ func TestMetaSelector_ColdStartProvisionalAndMinSampleEnforcement(t *testing.T) 
 		t.Fatalf("expected provisional trusted donchian_breakout on empty stats, got %+v", freshSD)
 	}
 
-	// 2. Partial history (< 10 trades): still Provisional=true and identical 0.5x weight.
+	// 2. Partial history (< 10 trades) with IsEnabled=true: still Provisional=true and 0.5x weight.
 	partialStore := &stubMetaStore{
 		runs: []db.ValidationRun{approvedRun},
 		stats: map[string]models.StrategyStat{
 			"donchian_breakout:TRENDING_UP": {
 				SymbolID: 1, Timeframe: "1h", StrategyID: "donchian_breakout", Regime: "TRENDING_UP",
-				SampleSize: 7, ExpectancyR: 0.05, IsEnabled: false,
+				SampleSize: 7, ExpectancyR: 0.05, IsEnabled: true,
 			},
 		},
 	}
@@ -246,7 +246,25 @@ func TestMetaSelector_ColdStartProvisionalAndMinSampleEnforcement(t *testing.T) 
 		t.Fatalf("partial stats Evaluate failed: %v", err)
 	}
 	if partialDec.Decision != DecisionLong || partialDec.TrustedCount != 1 {
-		t.Fatalf("expected provisional TRUSTED LONG with <10 trades, got %+v", partialDec)
+		t.Fatalf("expected provisional TRUSTED LONG with <10 enabled trades, got %+v", partialDec)
+	}
+
+	// 2b. Manual disable (IsEnabled=false) must stay DISABLED even when SampleSize < 10.
+	manuallyDisabledStore := &stubMetaStore{
+		runs: []db.ValidationRun{approvedRun},
+		stats: map[string]models.StrategyStat{
+			"donchian_breakout:TRENDING_UP": {
+				SymbolID: 1, Timeframe: "1h", StrategyID: "donchian_breakout", Regime: "TRENDING_UP",
+				SampleSize: 5, ExpectancyR: 0.30, IsEnabled: false,
+			},
+		},
+	}
+	manualDec, err := NewSelector(manuallyDisabledStore).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("manual disable Evaluate failed: %v", err)
+	}
+	if manualDec.Decision != DecisionNoTrade || manualDec.TrustedCount != 0 {
+		t.Fatalf("expected DISABLED / NO_TRADE when IsEnabled=false even with SampleSize < 10, got %+v", manualDec)
 	}
 
 	// Compare exact 0.5x provisional weight against proven SampleSize=10 at baseline ExpectancyR=0.15 (expFactor=1.0).
@@ -293,5 +311,102 @@ func TestMetaSelector_ColdStartProvisionalAndMinSampleEnforcement(t *testing.T) 
 	}
 	if poorDec.Decision != DecisionNoTrade || poorDec.TrustedCount != 0 {
 		t.Fatalf("expected DISABLED / NO_TRADE when SampleSize >= 10 and ExpectancyR < 0.15, got %+v", poorDec)
+	}
+}
+
+func TestMetaSelector_LivePaperRequiredStrategies(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	candles := makeTrendBreakoutCandles(base)
+	sym := models.Symbol{ID: 1, QueryName: "solana", DisplayName: "سولانا", ExchangePair: "SOLUSDT", AssetClass: models.AssetCrypto}
+	snap := &data.DataSnapshot{
+		Symbol:     sym,
+		Timeframe:  "1h",
+		CapturedAt: base.Add(75 * time.Hour),
+		Candles:    candles,
+	}
+	pa := priceaction.AnalyzeDefault(candles, "1h")
+	reg := strategy.RegimeResult{Regime: strategy.RegimeTrendingUp, ADX: 30, ATR: 2.0}
+
+	liveRun := db.ValidationRun{
+		ID:         99,
+		SymbolID:   1,
+		Timeframe:  "1h",
+		StrategyID: "funding_oi_sentiment",
+		Approved:   false,
+		ResultJSON: `{"status":"LIVE_PAPER_REQUIRED","requiresLiveTelemetry":true}`,
+	}
+
+	findSD := func(dec ConsensusDecision, id string) *StrategyDecision {
+		for i := range dec.Strategies {
+			if dec.Strategies[i].StrategyID == id {
+				return &dec.Strategies[i]
+			}
+		}
+		return nil
+	}
+
+	// 1. SampleSize < 10 (empty stats) => TRUSTED, Provisional=true, LivePaperRequired=true, 0.5x weight.
+	decCold, err := NewSelector(&stubMetaStore{runs: []db.ValidationRun{liveRun}, stats: map[string]models.StrategyStat{}}).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("cold LIVE_PAPER_REQUIRED Evaluate failed: %v", err)
+	}
+	sdCold := findSD(decCold, "funding_oi_sentiment")
+	if sdCold == nil || sdCold.Status != StatusTrusted || !sdCold.Provisional || !sdCold.LivePaperRequired || sdCold.Weight <= 0 {
+		t.Fatalf("expected TRUSTED provisional LIVE_PAPER_REQUIRED on cold start, got %+v", sdCold)
+	}
+
+	// 2. SampleSize < 10 with IsEnabled=false => stays DISABLED.
+	decManualOff, err := NewSelector(&stubMetaStore{
+		runs: []db.ValidationRun{liveRun},
+		stats: map[string]models.StrategyStat{
+			"funding_oi_sentiment:TRENDING_UP": {
+				SymbolID: 1, Timeframe: "1h", StrategyID: "funding_oi_sentiment", Regime: "TRENDING_UP",
+				SampleSize: 4, ExpectancyR: 0.40, IsEnabled: false,
+			},
+		},
+	}).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("manual off LIVE_PAPER_REQUIRED Evaluate failed: %v", err)
+	}
+	sdOff := findSD(decManualOff, "funding_oi_sentiment")
+	if sdOff == nil || sdOff.Status != StatusDisabled {
+		t.Fatalf("expected DISABLED when manually disabled even with SampleSize < 10, got %+v", sdOff)
+	}
+
+	// 3. SampleSize >= 10 with ExpectancyR < 0.15 => DISABLED.
+	decPoor, err := NewSelector(&stubMetaStore{
+		runs: []db.ValidationRun{liveRun},
+		stats: map[string]models.StrategyStat{
+			"funding_oi_sentiment:TRENDING_UP": {
+				SymbolID: 1, Timeframe: "1h", StrategyID: "funding_oi_sentiment", Regime: "TRENDING_UP",
+				SampleSize: 10, ExpectancyR: 0.10, IsEnabled: true,
+			},
+		},
+	}).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("poor LIVE_PAPER_REQUIRED Evaluate failed: %v", err)
+	}
+	sdPoor := findSD(decPoor, "funding_oi_sentiment")
+	if sdPoor == nil || sdPoor.Status != StatusDisabled {
+		t.Fatalf("expected DISABLED when SampleSize >= 10 and ExpectancyR < 0.15, got %+v", sdPoor)
+	}
+
+	// 4. SampleSize >= 10 with ExpectancyR >= 0.15 and IsEnabled=true => TRUSTED, non-provisional.
+	decGood, err := NewSelector(&stubMetaStore{
+		runs: []db.ValidationRun{liveRun},
+		stats: map[string]models.StrategyStat{
+			"funding_oi_sentiment:TRENDING_UP": {
+				SymbolID: 1, Timeframe: "1h", StrategyID: "funding_oi_sentiment", Regime: "TRENDING_UP",
+				SampleSize: 12, ExpectancyR: 0.25, IsEnabled: true,
+			},
+		},
+	}).Evaluate(ctx, snap, &pa, reg)
+	if err != nil {
+		t.Fatalf("good LIVE_PAPER_REQUIRED Evaluate failed: %v", err)
+	}
+	sdGood := findSD(decGood, "funding_oi_sentiment")
+	if sdGood == nil || sdGood.Status != StatusTrusted || sdGood.Provisional || !sdGood.LivePaperRequired {
+		t.Fatalf("expected non-provisional TRUSTED LIVE_PAPER_REQUIRED when ExpectancyR >= 0.15, got %+v", sdGood)
 	}
 }
